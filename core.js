@@ -1,0 +1,507 @@
+/**
+ * Whale orchestration core (storage + queue), independent from the DSH host.
+ * A driver supplies the actual Agent session operations.
+ */
+import fs from 'node:fs';
+import fsp from 'node:fs/promises';
+import path from 'node:path';
+
+const MAX_PROMPT = 16000;
+const MAX_SUMMARY = 24000;
+const MAX_FEED = 120;
+const MAX_TASKS = 200;
+
+function invalid(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+function defaultSettings() {
+  return {
+    assistantModel: null,
+    taskModel: null,
+  };
+}
+
+function defaultState(defaultWorkspace, maxParallel) {
+  return {
+    version: 1,
+    paused: false,
+    maxParallel,
+    defaultWorkspace,
+    nextTaskId: 1,
+    nextFeedId: 1,
+    tasks: {},
+    feed: [],
+    settings: defaultSettings(),
+  };
+}
+
+function cleanTitle(text) {
+  const first = text.split(/\r?\n/).map((line) => line.trim()).find(Boolean) ?? '未命名事项';
+  const plain = first.replace(/^#+\s*/, '').replace(/\s+/g, ' ');
+  return plain.length > 52 ? `${plain.slice(0, 51)}…` : plain;
+}
+
+function asResult(value) {
+  if (value && typeof value === 'object' && typeof value.outcome === 'string') return value;
+  return { outcome: 'completed', summary: typeof value === 'string' ? value : '' };
+}
+
+export class WhaleCore {
+  constructor({ stateDir, defaultWorkspace, adapter, maxParallel = 2, now = () => Date.now(), logger = console }) {
+    if (!stateDir || !defaultWorkspace) throw new Error('stateDir and defaultWorkspace are required');
+    if (!adapter || typeof adapter.run !== 'function') throw new Error('Whale requires a session driver');
+    this.stateDir = path.resolve(stateDir);
+    this.stateFile = path.join(this.stateDir, 'state.json');
+    this.defaultWorkspace = path.resolve(defaultWorkspace);
+    this.adapter = adapter;
+    this.maxParallel = Math.max(1, Math.min(8, Number.isInteger(maxParallel) ? maxParallel : 2));
+    this.now = now;
+    this.logger = logger;
+    this.state = defaultState(this.defaultWorkspace, this.maxParallel);
+    this.saveChain = Promise.resolve();
+    this.disposed = false;
+    this.pumping = false;
+    this.listeners = new Set();
+  }
+
+  init() {
+    fs.mkdirSync(this.stateDir, { recursive: true });
+    fs.mkdirSync(this.defaultWorkspace, { recursive: true });
+    if (!fs.existsSync(this.stateFile)) {
+      this.state = defaultState(this.defaultWorkspace, this.maxParallel);
+      this.writeAtomic(JSON.stringify(this.state, null, 2));
+      return this;
+    }
+    try {
+      const loaded = JSON.parse(fs.readFileSync(this.stateFile, 'utf8'));
+      if (!loaded || typeof loaded !== 'object' || loaded.version !== 1
+        || !loaded.tasks || typeof loaded.tasks !== 'object' || !Array.isArray(loaded.feed)) {
+        throw new Error('unsupported state layout');
+      }
+      this.state = loaded;
+      this.state.settings = {
+        ...defaultSettings(),
+        ...(loaded.settings && typeof loaded.settings === 'object' && !Array.isArray(loaded.settings) ? loaded.settings : {}),
+      };
+      this.state.paused = Boolean(this.state.paused);
+      this.state.maxParallel = this.maxParallel;
+      this.state.defaultWorkspace = this.defaultWorkspace;
+      this.state.nextTaskId = Number.isFinite(loaded.nextTaskId) ? loaded.nextTaskId : 1;
+      this.state.nextFeedId = Number.isFinite(loaded.nextFeedId) ? loaded.nextFeedId : 1;
+      // Persist the normalized fields (new default workspace/config shape)
+      // so the file on disk matches what this running instance uses.
+      this.writeAtomic(JSON.stringify(this.state, null, 2));
+    } catch (error) {
+      const backup = `${this.stateFile}.corrupt-${this.now()}`;
+      try { fs.renameSync(this.stateFile, backup); } catch {}
+      this.logger.warn?.(`[whale] state was unreadable, kept backup at ${backup}: ${error.message}`);
+      this.state = defaultState(this.defaultWorkspace, this.maxParallel);
+      this.writeAtomic(JSON.stringify(this.state, null, 2));
+    }
+
+    // A previous host/plugin lifetime cannot own our waiters anymore. Never leave
+    // recovered tasks looking as though they are still being watched.
+    let recovered = false;
+    for (const task of Object.values(this.state.tasks)) {
+      if (task.status === 'starting' || task.status === 'running') {
+        task.status = 'failed';
+        task.error = 'Whale 在任务执行期间被重载或重启，已停止跟踪。请重试；旧会话仍可能保留在 DSH 中。';
+        task.endedAt = this.now();
+        task.updatedAt = task.endedAt;
+        delete task.cancelRequested;
+        this.appendFeed('whale', `任务「${task.title}」在 Whale 重载/重启时尚未结束，未计为完成。`, task.id, 'notice');
+        recovered = true;
+      }
+    }
+    // Completion no longer waits for manual acceptance. Migrate tasks left in
+    // the old waiting state exactly once; later reloads see them as done.
+    let accepted = false;
+    for (const task of Object.values(this.state.tasks)) {
+      if (task.status !== 'awaiting_acceptance') continue;
+      task.status = 'done';
+      task.acceptedAt = task.endedAt ?? this.now();
+      task.autoAccepted = true;
+      task.updatedAt = this.now();
+      this.appendFeed('whale', `已自动通过验收：${task.title}`, task.id, 'notice');
+      accepted = true;
+    }
+    if (recovered || accepted) this.writeAtomic(JSON.stringify(this.state, null, 2));
+    if (!this.state.paused) queueMicrotask(() => { void this.pump(); });
+    return this;
+  }
+
+  dispose() {
+    if (this.disposed) return;
+    this.disposed = true;
+    // Tasks own ordinary DSH sessions outside this plugin's dispose scope.
+    // Cancel their turns before a reload marks them failed, otherwise a retry
+    // could run a second agent against the same files while the old one is
+    // still working. Tasks without a session yet observe `disposed` through
+    // the driver's isCancelled hook.
+    for (const task of Object.values(this.state.tasks)) {
+      if ((task.status !== 'starting' && task.status !== 'running') || !task.sessionId) continue;
+      try {
+        const pending = this.adapter.cancel?.(task.sessionId);
+        if (pending && typeof pending.catch === 'function') {
+          pending.catch((error) => this.logger.warn?.(`[whale] cancel on dispose failed for ${task.id}: ${error?.message ?? error}`));
+        }
+      } catch (error) {
+        this.logger.warn?.(`[whale] cancel on dispose failed for ${task.id}: ${error?.message ?? error}`);
+      }
+    }
+  }
+
+  writeAtomic(text) {
+    const temp = `${this.stateFile}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(temp, text, 'utf8');
+    fs.renameSync(temp, this.stateFile);
+  }
+
+  async save() {
+    if (this.disposed) return;
+    const text = JSON.stringify(this.state, null, 2);
+    const run = this.saveChain.then(async () => {
+      if (this.disposed) return;
+      const temp = `${this.stateFile}.${process.pid}.${this.now()}.tmp`;
+      await fsp.writeFile(temp, text, 'utf8');
+      await fsp.rename(temp, this.stateFile);
+    });
+    this.saveChain = run.catch(() => {});
+    return run;
+  }
+
+  snapshot() {
+    const tasks = Object.values(this.state.tasks)
+      .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
+      .map((task) => structuredClone(task));
+    return {
+      version: 1,
+      paused: this.state.paused,
+      maxParallel: this.state.maxParallel,
+      defaultWorkspace: this.state.defaultWorkspace,
+      settings: structuredClone(this.state.settings),
+      tasks,
+      feed: structuredClone(this.state.feed),
+    };
+  }
+
+  appendFeed(role, text, taskId, kind) {
+    const max = role === 'whale' ? MAX_SUMMARY : MAX_PROMPT;
+    const shown = String(text ?? '').slice(0, max);
+    this.state.feed.push({
+      id: `F-${this.state.nextFeedId++}`,
+      role,
+      text: shown,
+      at: this.now(),
+      ...(taskId ? { taskId } : {}),
+      ...(kind ? { kind } : {}),
+    });
+    if (this.state.feed.length > MAX_FEED) {
+      this.state.feed.splice(0, this.state.feed.length - MAX_FEED);
+    }
+    const item = this.state.feed[this.state.feed.length - 1];
+    for (const listener of this.listeners) {
+      try { listener(item); } catch (error) { this.logger.warn?.('[whale] feed listener failed:', error); }
+    }
+  }
+
+  subscribe(listener) {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  async submit({ text, workdir, prepared } = {}) {
+    if (this.disposed) throw new Error('Whale is shutting down');
+    if (typeof text !== 'string' || !text.trim()) throw invalid('请先写下要完成的任务。');
+    const prompt = text.trim();
+    if (prompt.length > MAX_PROMPT) throw invalid(`任务说明太长，请控制在 ${MAX_PROMPT} 个字符以内。`);
+    const dirText = typeof workdir === 'string' ? workdir.trim() : '';
+    if (dirText.length > 1000) throw invalid('工作目录路径太长。');
+    const workdirAbs = dirText ? path.resolve(this.defaultWorkspace, dirText) : this.defaultWorkspace;
+    const live = Object.values(this.state.tasks).filter((task) => ['queued', 'starting', 'running'].includes(task.status));
+    if (live.length >= MAX_TASKS) throw invalid('队列中未完成的事项过多，请先处理已有事项。');
+
+    const id = `T-${this.state.nextTaskId++}`;
+    const at = this.now();
+    const task = {
+      id,
+      title: cleanTitle(prepared?.title ? String(prepared.title) : prompt),
+      prompt,
+      workdir: workdirAbs,
+      status: 'queued',
+      createdAt: at,
+      updatedAt: at,
+      attempts: 0,
+      model: this.state.settings.taskModel ? structuredClone(this.state.settings.taskModel) : null,
+    };
+    if (prepared?.brief) task.brief = String(prepared.brief).slice(0, 12000);
+    if (Array.isArray(prepared?.acceptance)) {
+      task.acceptance = prepared.acceptance.filter((x) => typeof x === 'string').slice(0, 6).map((x) => x.slice(0, 500));
+    }
+    this.state.tasks[id] = task;
+    this.appendFeed('user', prompt, id, 'request');
+    if (prepared?.warning) {
+      this.appendFeed('whale', `Whale 助手未能完成执行简报，已按原始需求派发：${String(prepared.warning).slice(0, 500)}`, id, 'notice');
+    }
+    await this.save();
+    void this.pump();
+    return { ...this.snapshot(), submittedId: id };
+  }
+
+  async saveSettings({ assistantModel, taskModel } = {}) {
+    const previous = this.state.settings;
+    this.state.settings = {
+      assistantModel: assistantModel === undefined ? previous.assistantModel : assistantModel,
+      taskModel: taskModel === undefined ? previous.taskModel : taskModel,
+    };
+    try {
+      await this.save();
+    } catch (error) {
+      this.state.settings = previous;
+      throw error;
+    }
+    return this.snapshot();
+  }
+
+  activeCount() {
+    return Object.values(this.state.tasks).filter((task) => task.status === 'starting' || task.status === 'running').length;
+  }
+
+  async pump() {
+    if (this.disposed || this.pumping) return;
+    this.pumping = true;
+    try {
+      let changed = false;
+      while (!this.disposed && !this.state.paused && this.activeCount() < this.state.maxParallel) {
+        const next = Object.values(this.state.tasks)
+          .filter((task) => task.status === 'queued')
+          .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0];
+        if (!next) break;
+        next.status = 'starting';
+        next.updatedAt = this.now();
+        changed = true;
+        void this.runTask(next.id);
+      }
+      if (changed) await this.save();
+    } catch (error) {
+      this.logger.error?.('[whale] pump failed:', error);
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  async runTask(id) {
+    const task = this.state.tasks[id];
+    if (!task || task.status !== 'starting') return;
+    try {
+      if (task.cancelRequested) {
+        this.markCancelled(task);
+        return;
+      }
+      if (!task.workdir) throw new Error('任务缺少工作目录');
+      const followUp = task.sessionId && task.pendingFollowUp ? task.pendingFollowUp : null;
+      delete task.pendingFollowUp;
+      const hooks = {
+        onSession: async (sessionId) => {
+          if (!sessionId || typeof sessionId !== 'string') throw new Error('执行器没有返回会话 ID');
+          task.sessionId = sessionId;
+          if (!task.cancelRequested) {
+            task.status = 'running';
+            task.startedAt = this.now();
+            task.updatedAt = task.startedAt;
+          } else {
+            task.updatedAt = this.now();
+          }
+          await this.save();
+        },
+        isCancelled: () => task.cancelRequested === true || this.disposed,
+      };
+      let result;
+      if (followUp) {
+        if (typeof this.adapter.continue !== 'function') throw new Error('执行器不支持继续已有任务');
+        result = asResult(await this.adapter.continue(task, followUp, hooks));
+      } else {
+        await fsp.mkdir(task.workdir, { recursive: true });
+        result = asResult(await this.adapter.run(task, hooks));
+      }
+      const at = this.now();
+      if (result.outcome === 'completed') {
+        // A cancel click can race with the final turn. The Agent may have
+        // finished before cancellation reached it; keep the real result
+        // visible instead of claiming it was stopped.
+        const summary = String(result.summary ?? '').trim().slice(0, MAX_SUMMARY);
+        if (!summary) throw new Error('执行会话已结束，但没有返回可阅读的结果。');
+        const lateCancel = task.cancelRequested === true;
+        task.status = 'done';
+        task.summary = summary;
+        task.acceptedAt = at;
+        task.autoAccepted = true;
+        task.error = undefined;
+        task.endedAt = at;
+        task.updatedAt = at;
+        delete task.cancelRequested;
+        if (lateCancel) {
+          this.appendFeed('whale', `取消请求到达时「${task.title}」已执行完成，结果已保留并自动通过验收。`, task.id, 'notice');
+        }
+        this.appendFeed('whale', `「${task.title}」执行完成，已自动通过验收。\n\n${summary}`, task.id, 'result');
+      } else if (task.cancelRequested || result.outcome === 'aborted') {
+        this.markCancelled(task, at);
+      } else {
+        throw new Error(String(result.error || result.summary || '执行器没有成功完成该任务'));
+      }
+    } catch (error) {
+      const at = this.now();
+      if (task.cancelRequested) {
+        this.markCancelled(task, at);
+      } else {
+        task.status = 'failed';
+        task.error = String(error?.message ? error.message : error).slice(0, 2000);
+        this.appendFeed('whale', `任务「${task.title}」未能完成：${task.error}`, task.id, 'error');
+      }
+      task.endedAt = at;
+      task.updatedAt = at;
+      if (!task.cancelRequested) this.logger.warn?.(`[whale] task ${task.id} failed: ${task.error}`);
+    } finally {
+      if (!this.disposed) {
+        try { await this.save(); } catch (error) { this.logger.error?.('[whale] final save failed:', error); }
+        void this.pump();
+      }
+    }
+  }
+
+  findTask(id) {
+    const task = this.state.tasks[id];
+    if (!task) throw invalid('找不到这个事项。');
+    return task;
+  }
+
+  markCancelled(task, at = this.now(), text = `任务「${task.title}」已取消。`) {
+    if (task.status === 'cancelled' && !task.cancelRequested) return;
+    task.status = 'cancelled';
+    task.error = undefined;
+    task.endedAt = at;
+    task.updatedAt = at;
+    delete task.cancelRequested;
+    delete task.pendingFollowUp;
+    this.appendFeed('whale', text, task.id, 'notice');
+  }
+
+  async continueTask(id, { text, prepared } = {}) {
+    if (this.disposed) throw new Error('Whale is shutting down');
+    const task = this.findTask(id);
+    if (task.status === 'cancelled') throw invalid('这个事项已取消，不能继续。');
+    if (task.status === 'running' || task.status === 'starting') {
+      throw invalid('这个事项正在执行，暂时不能追加要求，请等它完成。');
+    }
+    if (typeof text !== 'string' || !text.trim()) throw invalid('请先写下要补充的要求。');
+    const prompt = text.trim();
+    if (prompt.length > MAX_PROMPT) throw invalid(`补充要求太长，请控制在 ${MAX_PROMPT} 个字符以内。`);
+    const at = this.now();
+    const brief = prepared?.brief ? String(prepared.brief).slice(0, 12000) : '';
+    const combinedTaskPrompt = `${task.prompt}\n\n后续补充：\n${prompt}`;
+    if (combinedTaskPrompt.length > MAX_PROMPT) throw invalid(`任务说明与补充要求合计太长，请拆分为更短的补充后再试。`);
+    task.prompt = combinedTaskPrompt;
+    if (brief) task.brief = [task.brief, brief].filter(Boolean).join('\n\n').slice(0, 12000);
+    if (task.status === 'queued') {
+      if (task.sessionId && task.pendingFollowUp) {
+        const combined = `${task.pendingFollowUp.text}\n\n${prompt}`;
+        if (combined.length > MAX_PROMPT) throw invalid(`补充要求太长，请控制在 ${MAX_PROMPT} 个字符以内。`);
+        task.pendingFollowUp = { ...task.pendingFollowUp, text: combined, ...(brief ? { brief: [task.pendingFollowUp.brief, brief].filter(Boolean).join('\n\n').slice(0, 12000) } : {}) };
+      }
+      task.updatedAt = at;
+      this.appendFeed('user', prompt, task.id, 'followup');
+      await this.save();
+      return { ...this.snapshot(), continuedId: task.id };
+    }
+    if (task.sessionId) {
+      task.pendingFollowUp = { text: prompt, at, ...(brief ? { brief } : {}) };
+    }
+    task.status = 'queued';
+    task.updatedAt = at;
+    delete task.error;
+    delete task.summary;
+    delete task.acceptedAt;
+    delete task.endedAt;
+    delete task.cancelRequested;
+    this.appendFeed('user', prompt, task.id, 'followup');
+    await this.save();
+    void this.pump();
+    return { ...this.snapshot(), continuedId: task.id };
+  }
+
+  async pause() {
+    this.state.paused = true;
+    await this.save();
+    return this.snapshot();
+  }
+
+  async resume() {
+    this.state.paused = false;
+    await this.save();
+    void this.pump();
+    return this.snapshot();
+  }
+
+  async cancelTask(id) {
+    const task = this.findTask(id);
+    if (!['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status)) {
+      throw invalid('这个状态的任务不能取消。');
+    }
+    const at = this.now();
+    if (task.status === 'running' || task.status === 'starting') {
+      task.cancelRequested = true;
+      task.updatedAt = at;
+      // Let the driver settle after its last `isCancelled` check. Its own
+      // cancellation is the one that can interrupt an admitted prompt; this
+      // avoids a second idle `cancel` racing before the prompt exists.
+      try {
+        await this.adapter.cancel(task.sessionId);
+      } catch (error) {
+        delete task.cancelRequested;
+        throw new Error(`取消失败：${error?.message ? error.message : error}`);
+      }
+    } else {
+      this.markCancelled(task, at);
+    }
+    await this.save();
+    return this.snapshot();
+  }
+
+  async retryTask(id) {
+    const task = this.findTask(id);
+    if (!['failed', 'cancelled'].includes(task.status)) throw invalid('只有失败或已取消的任务可以重试。');
+    const at = this.now();
+    if (Object.values(this.state.tasks).filter((item) => ['queued', 'starting', 'running'].includes(item.status)).length >= MAX_TASKS) {
+      throw invalid('队列中未完成的事项过多，请先处理已有事项。');
+    }
+    task.status = 'queued';
+    task.attempts = (task.attempts ?? 0) + 1;
+    delete task.sessionId;
+    delete task.summary;
+    delete task.error;
+    delete task.startedAt;
+    delete task.endedAt;
+    delete task.cancelRequested;
+    delete task.pendingFollowUp;
+    task.updatedAt = at;
+    this.appendFeed('whale', `已重新排队：${task.title}`, task.id, 'notice');
+    await this.save();
+    void this.pump();
+    return this.snapshot();
+  }
+
+  async acceptTask(id) {
+    const task = this.findTask(id);
+    if (task.status !== 'awaiting_acceptance') throw invalid('只有等待验收的任务可以通过验收。');
+    const at = this.now();
+    task.status = 'done';
+    task.acceptedAt = at;
+    task.updatedAt = at;
+    this.appendFeed('whale', `已验收通过：${task.title}`, task.id, 'notice');
+    await this.save();
+    return this.snapshot();
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Whale",
+    "description": "一个入口把任务交给独立 DSH 会话自动执行，持久跟踪进度，带回结果供你验收。当前为 MVP：每次提交一个独立事项，不自动拆分目标。",
+    "detail": "docs/DETAIL.md"
+  }
+}

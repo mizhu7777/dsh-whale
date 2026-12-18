@@ -1,0 +1,168 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { pathToFileURL } from 'node:url';
+import { QQRemote } from '../qq.js';
+
+function fakeConnectors(events = {}) {
+  const sent = [];
+  class FakeQQBot {
+    constructor() { this.handlers = new Map(); }
+    on(name, fn) { this.handlers.set(name, fn); }
+    async start() { events.started = true; }
+    stop() { events.stopped = true; }
+    async sendText(target, text) { sent.push({ target, text }); }
+  }
+  return {
+    sent,
+    connectors: {
+      QQBot: FakeQQBot,
+      startQrConnect: () => () => {},
+      qrcode: { toString: async () => '<svg></svg>' },
+    },
+  };
+}
+
+const quiet = { info() {}, warn() {}, error() {} };
+
+async function makeRemote(t, connectors) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-qq-'));
+  t.after(async () => { await new Promise((r) => setTimeout(r, 20)); await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); });
+  const calls = [];
+  const remote = new QQRemote({
+    stateDir: dir,
+    connectors,
+    logger: quiet,
+    onMessage: async (msg) => { calls.push(msg); return { reply: 'ok' }; },
+  });
+  await remote.load();
+  return { remote, dir, calls };
+}
+
+test('a non-owner private message cannot command Whale', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  await remote.startBot();
+  await remote.handleInbound({}, { messageId: 'm1', senderId: 'STRANGER', content: '删掉所有文件', replyTarget: { scope: 'c2c', targetId: 'STRANGER' } });
+  await remote.handleInbound({}, { messageId: 'm2', senderId: 'OWNER', content: 'hi', kind: 'group', replyTarget: { scope: 'group', targetId: 'G1' } });
+  assert.equal(calls.length, 0);
+});
+
+test('the bound owner can command Whale from a private chat', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  // startBot() needs credentials, exactly as a real bound instance has them.
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+  await remote.handleInbound({}, { messageId: 'm3', senderId: 'OWNER', content: '整理周报', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].text, '整理周报');
+  assert.equal(sent.at(-1).text, 'ok');
+});
+
+test('the owner receives the dispatch acknowledgement and reply from the assistant result shape', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const { remote } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+  remote.onMessage = async ({ text }) => (text === '任务'
+    ? { action: 'dispatch', message: '已交给 Whale 执行：T-1', taskId: 'T-1' }
+    : { action: 'reply', message: '你好，我是 Whale。' });
+  await remote.handleInbound({}, { messageId: 'm10', senderId: 'OWNER', content: '任务', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  await remote.handleInbound({}, { messageId: 'm11', senderId: 'OWNER', content: '你好', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  assert.deepEqual(sent.map((item) => item.text), ['已交给 Whale 执行：T-1', '你好，我是 Whale。']);
+});
+
+test('a duplicate QQ message is processed once', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  const msg = { messageId: 'same', senderId: 'OWNER', content: '任务', replyTarget: { scope: 'c2c', targetId: 'OWNER' } };
+  await remote.handleInbound({}, msg);
+  await remote.handleInbound({}, msg);
+  assert.equal(calls.length, 1);
+});
+
+test('credentials are stored only locally and state never returns the secret', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, dir } = await makeRemote(t, connectors);
+  const generation = ++remote.qrGeneration;
+  await remote.onCredentials({ appId: 'A1', appSecret: 'SECRET', userOpenid: 'OWNER' }, generation);
+  assert.equal(remote.state().phase, 'bound');
+  assert.equal(JSON.stringify(remote.state()).includes('SECRET'), false);
+  const saved = JSON.parse(await fs.readFile(path.join(dir, 'qq-credentials.json'), 'utf8'));
+  assert.equal(saved.appId, 'A1');
+  await remote.disconnect();
+  await assert.rejects(() => fs.readFile(path.join(dir, 'qq-credentials.json'), 'utf8'), /ENOENT/);
+});
+
+test('a credential scoped to a stale QR generation is ignored', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote } = await makeRemote(t, connectors);
+  await remote.onCredentials({ appId: 'A2', appSecret: 'S', userOpenid: 'OWNER' }, 999);
+  assert.equal(remote.state().phase, 'idle');
+  assert.equal(remote.state().appId, null);
+});
+
+test('a QR success that finishes after disconnect or a newer QR generation cannot bind the bot', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, dir } = await makeRemote(t, connectors);
+  const generation = ++remote.qrGeneration;
+  const pending = remote.onCredentials({ appId: 'A1', appSecret: 'SECRET', userOpenid: 'OWNER' }, generation);
+  // onCredentials is now awaiting the credential write; supersede its ticket.
+  remote.finishQR();
+  await pending;
+  assert.equal(remote.phase, 'idle');
+  assert.equal(remote.appId, null);
+  assert.equal(remote.ownerOpenid, null);
+  await assert.rejects(() => fs.readFile(path.join(dir, 'qq-credentials.json'), 'utf8'), /ENOENT/);
+});
+
+test('a failed SDK load is cleared, then the hoisted fallback loads through a file URL', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-qq-fallback-'));
+  const previousProfile = process.env.DSH_PROFILE_DIR;
+  t.after(async () => {
+    if (previousProfile === undefined) delete process.env.DSH_PROFILE_DIR;
+    else process.env.DSH_PROFILE_DIR = previousProfile;
+    await fs.rm(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 });
+  });
+  // Run a copy without node_modules up its tree so the direct SDK import fails.
+  const modDir = path.join(root, 'isolated');
+  await fs.mkdir(modDir, { recursive: true });
+  await fs.writeFile(path.join(modDir, 'package.json'), JSON.stringify({ type: 'module' }));
+  await fs.writeFile(path.join(modDir, 'qq.js'), await fs.readFile(new URL('../qq.js', import.meta.url), 'utf8'));
+  const { QQRemote: IsolatedRemote } = await import(pathToFileURL(path.join(modDir, 'qq.js')).href);
+  const profile = path.join(root, 'profile');
+  await fs.mkdir(profile, { recursive: true });
+  await fs.writeFile(path.join(profile, 'package.json'), JSON.stringify({ name: 'fake-profile', private: true }));
+  process.env.DSH_PROFILE_DIR = profile;
+  const remote = new IsolatedRemote({ stateDir: path.join(root, 'state'), logger: quiet });
+  await assert.rejects(() => remote.getConnectors());
+  assert.equal(remote.connectors, undefined, 'a rejected loader must not stay cached');
+
+  const writePackage = async (name, body) => {
+    const dir = path.join(profile, 'node_modules', name);
+    await fs.mkdir(dir, { recursive: true });
+    await fs.writeFile(path.join(dir, 'package.json'), JSON.stringify({ name, version: '1.0.0', type: 'module', exports: './index.js' }));
+    await fs.writeFile(path.join(dir, 'index.js'), body);
+  };
+  await writePackage('@tencent-connect/qqbot-nodejs', 'export class QQBot { on() {} async start() {} stop() {} async sendText() {} }');
+  await writePackage('@tencent-connect/qqbot-connector', 'export function startQrConnect() { return () => {} }');
+  await writePackage('qrcode', 'export default { toString: async () => "<svg></svg>" }');
+  const loaded = await remote.getConnectors();
+  assert.equal(typeof loaded.QQBot, 'function');
+  assert.equal(typeof loaded.startQrConnect, 'function');
+  assert.equal(typeof loaded.qrcode.toString, 'function');
+  await remote.dispose();
+});

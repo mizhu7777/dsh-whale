@@ -1,0 +1,207 @@
+/**
+ * Whale's lightweight front-office model. It is a one-shot DSH LLM call,
+ * never a second agent runtime: it classifies one user request into either a
+ * direct reply or one independent task brief for the existing queue.
+ */
+const SYSTEM = [
+  '你是 Whale，一位中文 AI 任务管家。你只接收用户一条消息并做决策，不能直接调用工具。',
+  '返回严格 JSON（不要 markdown 代码块、不要额外说明），格式只能是以下之一：',
+  '1. 续做已有事项：{"action":"continue","taskId":"已有事项的 id","brief":"可选：给执行会话的补充简报"}',
+  '2. 新建并派发独立任务：{"action":"dispatch","title":"简短标题","brief":"自包含的执行要求","acceptance":["可检查的验收点"],"workdir":"可选项目目录"}',
+  '3. 简单问答/澄清/无需执行：{"action":"reply","message":"简洁有用的回复"}',
+  '规则：',
+  '- 先对照提供的“已有事项”（编号、状态、原始需求和最近结果）。如果本次消息是在补充、纠正、返工、追问同一项工作，或要求继续同一交付物，必须用 continue 指向原事项的 taskId，不要新建任务。即使原事项已完成或已自动通过，也继续用它。',
+  '- 仅当本次是新工作（不同目标或不同交付物），或原事项已取消且用户明确要求重新开始时，才用 dispatch 新建。',
+  '- 一条用户消息只对应一个动作；只能使用已有事项列表里真实存在的 taskId。',
+  '- 相关事项正在执行中（状态 running 或 starting）时，不要新建，也不要用 continue；用 reply 告诉用户该事项仍在进行，请等它完成。',
+  '- 相关事项只是在排队中（queued）时，用 continue 把补充并入同一事项。',
+  '- 对需要实际工作（研究、写文件、改代码、整理、检查、交付）的请求使用 dispatch；简单问候、只问概念或缺少关键项目的纯澄清才用 reply。',
+  '- 一条用户消息最多派发一个任务；不要虚构未提供的资料、路径或结果。',
+  '- dispatch 的 brief 要自包含、说明目标与交付，不承诺由你亲自完成；acceptance 给 1–4 条具体验收点。',
+  '- workdir 仅在用户明确指定目录时填写；否则省略。',
+  '- continue 的 brief 可省略；原执行会话保留之前的对话上下文。',
+  '- 不要声称已经完成执行；执行由 Whale 队列安排。',
+].join('\n');
+
+export class WhaleAssistant {
+  constructor({ ctx, core, getCatalog, logger = console }) {
+    this.ctx = ctx;
+    this.core = core;
+    this.getCatalog = getCatalog;
+    this.logger = logger;
+  }
+
+  async complete(prompt, route) {
+    const chunks = [];
+    let text = '';
+    let terminal;
+    let firstError;
+    for await (const chunk of this.ctx.llm.stream({
+      provider: route.provider,
+      model: route.model,
+      ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
+      system: SYSTEM,
+      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      maxTokens: 1800,
+    })) {
+      if (chunk.type === 'text-delta') { text += chunk.text; chunks.push(chunk.text); }
+      else if (chunk.type === 'finish') {
+        terminal = chunk.reason;
+        if (terminal.kind === 'error' || terminal.kind === 'aborted') {
+          firstError = new Error(terminal.failure?.message || (terminal.kind === 'aborted' ? '助手请求被中止' : '助手模型调用失败'));
+        }
+      }
+    }
+    if (firstError) throw firstError;
+    if (!terminal) throw new Error('助手模型响应没有结束标记');
+    if (terminal.kind !== 'stop') throw new Error(`助手模型响应未正常结束（${terminal.kind}）`);
+    const trimmed = text.trim();
+    if (!trimmed) throw new Error('助手模型没有返回内容');
+    return trimmed;
+  }
+
+  parse(raw) {
+    let value = raw.trim();
+    const fenced = value.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    if (fenced) value = fenced[1].trim();
+    const start = value.indexOf('{');
+    const end = value.lastIndexOf('}');
+    if (start >= 0 && end > start) value = value.slice(start, end + 1);
+    const parsed = JSON.parse(value);
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('执行简报格式无效');
+    if (parsed.action === 'reply') {
+      if (typeof parsed.message !== 'string' || !parsed.message.trim()) throw new Error('助手的 reply 为空');
+      return { action: 'reply', message: parsed.message.trim().slice(0, 12000) };
+    }
+    if (parsed.action === 'continue') {
+      const taskId = typeof parsed.taskId === 'string' ? parsed.taskId.trim() : '';
+      if (!taskId) throw new Error('续做事项缺少 taskId');
+      const brief = typeof parsed.brief === 'string' ? parsed.brief.trim().slice(0, 10000) : '';
+      return { action: 'continue', taskId, ...(brief ? { brief } : {}) };
+    }
+    if (parsed.action !== 'dispatch') throw new Error('执行简报 action 无效');
+    const title = typeof parsed.title === 'string' ? parsed.title.trim().slice(0, 52) : '';
+    const brief = typeof parsed.brief === 'string' ? parsed.brief.trim().slice(0, 10000) : '';
+    if (!title || !brief) throw new Error('执行简报缺少标题或要求');
+    return {
+      action: 'dispatch',
+      title,
+      brief,
+      acceptance: Array.isArray(parsed.acceptance)
+        ? parsed.acceptance.filter((x) => typeof x === 'string').slice(0, 4).map((x) => x.slice(0, 500))
+        : [],
+      ...(typeof parsed.workdir === 'string' && parsed.workdir.trim() ? { workdir: parsed.workdir.trim().slice(0, 500) } : {}),
+    };
+  }
+
+  /**
+   * Handle one incoming command. UI and QQ both reach this same path, so a
+   * QQ task is owned, tracked and displayed in Whale exactly like a web task.
+   */
+  async handleMessage({ text, workdir, source = 'web', signal }) {
+    const original = typeof text === 'string' ? text.trim() : '';
+    if (!original) {
+      const error = new Error('请先写下要完成的任务。');
+      error.status = 400;
+      throw error;
+    }
+    if (original.length > 16000) {
+      const error = new Error('任务说明太长，请控制在 16000 个字符以内。');
+      error.status = 400;
+      throw error;
+    }
+    const catalog = await this.getCatalog();
+    const settings = this.core.snapshot().settings;
+    const route = settings.assistantModel || catalog.default;
+    const context = Object.values(this.core.state.tasks)
+      .filter((task) => task.status !== 'cancelled')
+      .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
+      .slice(0, 12)
+      .map((task) => ({
+        id: task.id,
+        title: task.title,
+        status: task.status,
+        request: String(task.prompt ?? '').replace(/\s+/g, ' ').slice(0, 300),
+        ...(task.summary ? { result: String(task.summary).replace(/\s+/g, ' ').slice(0, 600) } : {}),
+      }));
+    const input = [
+      `来源：${source === 'qq' ? 'QQ 私聊' : 'Whale 网页主对话框'}`,
+      `默认工作区：${this.core.state.defaultWorkspace}`,
+      workdir ? `用户本次填写的执行目录：${workdir}` : '',
+      context.length ? `已有事项（判断是否续做同一事项时参考）：${JSON.stringify(context)}` : '',
+      '用户消息：',
+      original,
+    ].filter(Boolean).join('\n');
+
+    let decision;
+    let warning;
+    try {
+      const raw = await this.complete(input, route);
+      decision = this.parse(raw);
+    } catch (error) {
+      warning = `助手分类失败，已按原话直接派发（${error?.message ?? error}）。`;
+      this.logger.warn?.('[whale] assistant classification failed:', error?.message ?? error);
+      decision = { action: 'dispatch', title: '', brief: '', acceptance: [] };
+    }
+
+    if (decision.action === 'reply') {
+      this.core.appendFeed('user', original, undefined, 'request');
+      this.core.appendFeed('whale', decision.message, undefined, 'result');
+      await this.core.save();
+      return { action: 'reply', message: decision.message };
+    }
+
+    if (decision.action === 'continue') {
+      const task = this.core.state.tasks[decision.taskId];
+      if (!task) {
+        const message = `没有找到要续做的事项 ${decision.taskId}，本次未新建任务。`;
+        this.core.appendFeed('user', original, undefined, 'request');
+        this.core.appendFeed('whale', message, undefined, 'notice');
+        await this.core.save();
+        return { action: 'reply', message };
+      }
+      if (task.status === 'starting' || task.status === 'running') {
+        const message = `这件事已在 ${task.id}「${task.title}」中执行中，本次没有新建任务；请等它完成。`;
+        this.core.appendFeed('user', original, task.id, 'followup');
+        this.core.appendFeed('whale', message, task.id, 'notice');
+        await this.core.save();
+        return { action: 'reply', message, taskId: task.id };
+      }
+      try {
+        await this.core.continueTask(task.id, {
+          text: original,
+          ...(decision.brief ? { prepared: { brief: decision.brief } } : {}),
+        });
+      } catch (error) {
+        const message = `未能并入已有事项 ${task.id}「${task.title}」：${error?.message ?? error}。本次没有新建任务。`;
+        this.core.appendFeed('user', original, task.id, 'followup');
+        this.core.appendFeed('whale', message, task.id, 'notice');
+        await this.core.save();
+        return { action: 'reply', message, taskId: task.id };
+      }
+      const message = `这是已有事项 ${task.id}「${task.title}」的后续要求，已并入同一执行会话，没有新建任务。`;
+      this.core.appendFeed('whale', message, task.id, 'accepted');
+      await this.core.save();
+      return { action: 'continue', message, taskId: task.id };
+    }
+
+    const chosenDir = workdir || decision.workdir;
+    const snapshot = await this.core.submit({
+      text: original,
+      workdir: chosenDir,
+      prepared: {
+        ...(decision.title ? { title: decision.title } : {}),
+        ...(decision.brief ? { brief: decision.brief } : {}),
+        ...(decision.acceptance?.length ? { acceptance: decision.acceptance } : {}),
+        ...(warning ? { warning } : {}),
+      },
+    });
+    const task = snapshot.submittedId ? this.core.state.tasks[snapshot.submittedId] : undefined;
+    const message = task
+      ? `已交给 Whale 执行：${task.id}「${task.title}」。任务会在独立 DSH 会话中运行，完成后回来等你验收。`
+      : '已交给 Whale 执行，完成后会回来等你验收。';
+    this.core.appendFeed('whale', message, task?.id, 'accepted');
+    await this.core.save();
+    return { action: 'dispatch', message, taskId: task?.id };
+  }
+}

@@ -1,0 +1,120 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { Advisor, compactTranscript } from '../advisor.js';
+
+const quiet = { info() {}, warn() {}, error() {} };
+
+test('compactTranscript includes main-model text and tool evidence while skipping injected context', () => {
+  const events = [
+    { type: 'user/message', data: { content: [{ type: 'text', text: '帮我检查项目' }], source: { kind: 'user' } } },
+    {
+      type: 'assistant/message',
+      data: {
+        turn: 1,
+        step: 1,
+        message: {
+          role: 'assistant',
+          content: [
+            { type: 'reasoning', text: '隐藏的推理' },
+            { type: 'text', text: '我先检查项目结构' },
+          ],
+        },
+      },
+    },
+    { type: 'tool/call', data: { name: 'read', arguments: '{"file_path":"a.js"}' } },
+    { type: 'tool/result', data: { message: { content: [{ type: 'text', text: '文件内容' }] } } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: 'runtime context' }], source: { kind: 'runtime-context' } } },
+    { type: 'user/message', data: { content: [{ type: 'text', text: '[Whale 顾问 · 定期审阅]\n建议' }], source: { kind: 'user' } } },
+  ];
+  const transcript = compactTranscript(events);
+  assert.match(transcript, /用户\/输入：帮我检查项目/);
+  assert.match(transcript, /主模型：我先检查项目结构/);
+  assert.match(transcript, /工具调用 read：\{"file_path":"a\.js"\}/);
+  assert.match(transcript, /工具结果：文件内容/);
+  assert.doesNotMatch(transcript, /隐藏的推理/);
+  assert.doesNotMatch(transcript, /runtime context/);
+  assert.doesNotMatch(transcript, /\[Whale 顾问/);
+});
+
+test('periodic advisor reviews the input starting this step, reads assistant messages, and forwards the signal', async () => {
+  const requests = [];
+  const ctx = {
+    llm: {
+      async *stream(request) {
+        requests.push(request);
+        yield { type: 'text-delta', text: '建议：补跑测试。' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    },
+  };
+  const advisor = new Advisor({
+    ctx,
+    stateDir: 'unused-by-beforeStep',
+    getCatalog: async () => ({ default: { provider: 'p', model: 'm' }, groups: [] }),
+    logger: quiet,
+  });
+  advisor.settings.sessions.s1 = { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 1 };
+  const events = [
+    { type: 'user/message', data: { content: [{ type: 'text', text: '旧目标' }], source: { kind: 'user' } } },
+    { type: 'assistant/message', data: { turn: 1, step: 1, message: { role: 'assistant', content: [{ type: 'text', text: '旧回答' }] } } },
+  ];
+  let snapshot = events;
+  const session = { header: { origin: 'user', delegationDepth: 0 }, snapshotEvents: () => snapshot };
+  const agent = { id: 's1', session };
+  const controller = new AbortController();
+  // These two messages are claimed for the new step but not yet appended to
+  // the session log when agent/pre-step runs.
+  const pending = [
+    { role: 'user', id: 'u-new', content: [{ type: 'text', text: '新目标' }], source: { kind: 'user' } },
+    { role: 'user', id: 'ctx-new', content: [{ type: 'text', text: 'runtime snapshot' }], source: { kind: 'runtime-context' } },
+  ];
+
+  const first = await advisor.beforeStep({ agent, step: 2, signal: controller.signal }, async () => ({ kind: 'enter', messages: pending }));
+  assert.equal(requests.length, 1);
+  assert.equal(requests[0].signal, controller.signal);
+  const prompt = requests[0].messages[0].content[0].text;
+  assert.match(prompt, /用户\/输入：旧目标/);
+  assert.match(prompt, /主模型：旧回答/);
+  assert.match(prompt, /用户\/输入：新目标/);
+  assert.doesNotMatch(prompt, /runtime snapshot/);
+  assert.equal(first.messages.length, 3);
+  assert.equal(first.messages[0], pending[0]);
+  assert.match(first.messages[2].content[0].text, /^\[Whale 顾问 · 定期审阅/);
+  assert.match(first.messages[2].content[0].text, /建议：补跑测试。/);
+
+  // First step of a new session: the snapshot is empty, but the claimed input still reaches the advisor.
+  snapshot = [];
+  const fresh = await advisor.beforeStep({ agent, step: 1, signal: controller.signal }, async () => ({ kind: 'enter', messages: pending }));
+  assert.equal(requests.length, 2);
+  assert.match(requests[1].messages[0].content[0].text, /用户\/输入：新目标/);
+  assert.equal(fresh.messages.length, 3);
+
+  // An already-cancelled step must not start another advisor request.
+  const aborted = new AbortController();
+  aborted.abort();
+  const cancelled = await advisor.beforeStep({ agent, step: 3, signal: aborted.signal }, async () => ({ kind: 'enter', messages: pending }));
+  assert.equal(requests.length, 2);
+  assert.equal(cancelled.messages.length, pending.length);
+});
+
+test('advisor settings roll back in memory when persistence fails', async () => {
+  const catalog = {
+    default: { provider: 'p', model: 'm' },
+    groups: [{ id: 'p', name: 'P', models: [{ id: 'm', name: 'M' }] }],
+  };
+  const advisor = new Advisor({
+    ctx: {},
+    stateDir: 'unused-by-set',
+    getCatalog: async () => catalog,
+    logger: quiet,
+  });
+  advisor.persist = async () => { throw new Error('disk full'); };
+  const desired = { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 3 };
+  await assert.rejects(() => advisor.set('s1', desired), /disk full/);
+  assert.deepEqual(advisor.get('s1'), { mode: 'off', model: null, everySteps: 5 });
+
+  const previous = { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 };
+  advisor.settings.sessions.s1 = previous;
+  await assert.rejects(() => advisor.set('s1', desired), /disk full/);
+  assert.deepEqual(advisor.get('s1'), previous);
+});

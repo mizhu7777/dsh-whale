@@ -1,0 +1,7 @@
+{
+  "meta": {
+    "title": "Whale",
+    "description": "One entry to dispatch tasks to independent DSH sessions, track progress persistently, and return results for acceptance. MVP: each submission is one independent item; goals are not split automatically.",
+    "detail": "docs/DETAIL.md"
+  }
+}

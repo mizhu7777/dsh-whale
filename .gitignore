@@ -1,0 +1,9 @@
+node_modules/
+.env
+.env.*
+*.log
+*.tgz
+state.json
+qq-credentials.json
+.DS_Store
+Thumbs.db

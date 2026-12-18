@@ -1,0 +1,65 @@
+{
+  "name": "dsh-whale",
+  "version": "0.2.0",
+  "description": "Whale — one entry to dispatch independent DSH task sessions, track their results, and accept deliveries.",
+  "type": "module",
+  "license": "MIT",
+  "author": "mizhu7777",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mizhu7777/dsh-whale.git"
+  },
+  "homepage": "https://github.com/mizhu7777/dsh-whale#readme",
+  "bugs": {
+    "url": "https://github.com/mizhu7777/dsh-whale/issues"
+  },
+  "keywords": [
+    "deepseek-harness",
+    "dsh",
+    "dsh-plugin",
+    "task-manager",
+    "agent"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "core.js",
+    "client.js",
+    "assistant.js",
+    "advisor.js",
+    "qq.js",
+    "settings.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "docs",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "dsh": "^0.3.0-rc.2"
+  },
+  "dependencies": {
+    "@tencent-connect/qqbot-connector": "1.2.0",
+    "@tencent-connect/qqbot-nodejs": "^1.1.0",
+    "qrcode": "^1.5.4"
+  },
+  "scripts": {
+    "check": "node --check index.js && node --check core.js && node --check assistant.js && node --check client.js && node --check settings.js && node --check qq.js && node --check advisor.js",
+    "test": "node --test test/*.test.mjs"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}
