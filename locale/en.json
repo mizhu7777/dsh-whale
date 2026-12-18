@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Whale",
-    "description": "One entry to dispatch tasks to independent DSH sessions, track progress persistently, and return results for acceptance. MVP: each submission is one independent item; goals are not split automatically.",
+    "description": "Whale dispatches tasks to independent native DSH sessions, manages a persistent task queue, supports remote collaboration through QQ, and provides a per-session AI advisor for independent review.",
     "detail": "docs/DETAIL.md"
   }
 }

@@ -1,7 +1,7 @@
 {
   "meta": {
     "title": "Whale",
-    "description": "一个入口把任务交给独立 DSH 会话自动执行，持久跟踪进度，带回结果供你验收。当前为 MVP：每次提交一个独立事项，不自动拆分目标。",
+    "description": "Whale 将任务派发到独立的 DSH 原生会话，提供持久化任务队列、QQ 远程协作，以及按会话启用的独立 AI 顾问。",
     "detail": "docs/DETAIL.md"
   }
 }
