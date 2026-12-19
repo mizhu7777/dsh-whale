@@ -524,6 +524,7 @@ window.__ModuleLoader__.load({
       const sessionId = props.sessionId;
       const saved = useAdvisorConfig(sessionId);
       const [draft, setDraft] = useState(null);
+      const [defaultOn, setDefaultOn] = useState(Boolean(saved?.defaults?.enabled));
       const [busy, setBusy] = useState(false);
       const [error, setError] = useState(null);
       const [ok, setOk] = useState(null);
@@ -532,6 +533,7 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         if (saved && !touched.current) {
           setDraft({ mode: saved.mode, model: saved.model, everySteps: saved.everySteps });
+          setDefaultOn(Boolean(saved.defaults?.enabled));
         }
       }, [saved]);
 
@@ -544,6 +546,14 @@ window.__ModuleLoader__.load({
       const catalog = saved.catalog;
       const locked = Boolean(props.locked) || busy;
       const update = (patch) => { touched.current = true; setOk(null); setError(null); setDraft((value) => ({ ...value, ...patch })); };
+      const reviewText = (last) => {
+        if (!last) return '还没有审阅记录。';
+        const when = new Date(last.at).toLocaleTimeString('zh-CN', { hour12: false, hour: '2-digit', minute: '2-digit' });
+        const kind = last.final ? '交付审阅' : '审阅';
+        if (last.outcome === 'no-concerns') return `最近${kind}：${when} · 没有发现需要补充的问题`;
+        if (last.outcome === 'advice') return `最近${kind}：${when} · 有建议（约 ${last.chars ?? 0} 字，最长保留 2000 字）`;
+        return `最近${kind}：${when} · 失败（${last.error ?? '未知原因'}）`;
+      };
 
       async function save() {
         setBusy(true); setError(null); setOk(null);
@@ -579,7 +589,23 @@ window.__ModuleLoader__.load({
             ? '关闭顾问，仅使用当前对话模型。'
             : draft.mode === 'on-demand'
               ? '主模型认为需要时，调用 whale_consult_advisor 请顾问审阅当前工作并返回建议。'
-              : '主模型每完成若干步，系统自动请顾问审阅一轮；发现问题会提醒主模型继续修改。会额外消耗顾问模型的用量并增加等待时间。')),
+              : '主模型每完成若干步，系统自动请顾问审阅一轮；交付前再审阅一次（建议会在这轮结束后补充为一条标注消息）。会额外消耗顾问模型的用量并增加等待时间。')),
+        h('div', { className: 'wh-field' },
+          h('label', { className: 'wh-label' }, '最近审阅'),
+          h('p', null, reviewText(saved.lastReview)),
+          h('label', { className: 'wh-label' },
+            h('input', {
+              type: 'checkbox', checked: defaultOn, disabled: locked,
+              onChange: async (event) => {
+                const next = event.target.checked;
+                setDefaultOn(next);
+                try {
+                  await api('advisor-defaults-set', { enabled: next, mode: draft.mode, everySteps: Math.max(1, Math.min(1000, Math.trunc(Number(draft.everySteps)) || 5)), model: draft.model });
+                  setOk(next ? '已设为新会话默认（当前设置）。' : '已关闭新会话默认。');
+                } catch (err) { setError(err?.message ? String(err.message) : String(err)); }
+              },
+            }),
+            ' 新会话默认使用这套顾问设置')),
         h('div', { className: 'wh-field' },
           h('label', { className: 'wh-label' }, '顾问模型'),
           h(ModelSelect, {

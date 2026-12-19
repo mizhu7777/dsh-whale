@@ -36,11 +36,54 @@ function isQQImageAttachment(attachment) {
   return typeof attachment?.url === 'string' && (type === 'image' || type.startsWith('image/'));
 }
 
+/** Markdown is fine in DSH but noisy in QQ; flatten the common constructs. */
+function toPlainText(text) {
+  let value = String(text ?? '');
+  value = value.replace(/```[a-zA-Z0-9_-]*\n?/g, '').replace(/```/g, '');
+  value = value.replace(/^#{1,6}\s+/gm, '');
+  value = value.replace(/\*\*([^*]+)\*\*/g, '$1').replace(/__([^_]+)__/g, '$1');
+  value = value.replace(/`([^`]+)`/g, '$1');
+  value = value.replace(/!\[([^\]]*)\]\(([^)]+)\)/g, '$1');
+  value = value.replace(/\[([^\]]+)\]\(([^)]+)\)/g, (_match, label, url) => (label === url ? label : `${label}（${url}）`));
+  value = value.replace(/^>\s?/gm, '');
+  value = value.split('\n').filter((line) => !/^\|?[\s:|-]+\|?$/.test(line) || !line.includes('|')).map((line) => {
+    const cells = line.trim().startsWith('|') && line.trim().endsWith('|')
+      ? line.trim().slice(1, -1).split('|').map((cell) => cell.trim()).filter(Boolean)
+      : [];
+    return cells.length ? cells.join(' · ') : line;
+  }).join('\n');
+  value = value.replace(/^[-*+]\s+/gm, '· ').replace(/\n{3,}/g, '\n\n');
+  return value.trim();
+}
+
+/**
+ * Split outbound text at paragraph/sentence boundaries so a chunk never cuts a
+ * sentence in half; a single over-long sentence is sliced as a last resort.
+ */
 function chunks(text, size = 1500) {
-  const value = String(text ?? '');
+  const value = String(text ?? '').trim();
+  if (!value) return [''];
+  if (value.length <= size) return [value];
   const out = [];
-  for (let i = 0; i < value.length; i += size) out.push(value.slice(i, i + size));
-  return out.length ? out : [''];
+  let current = '';
+  const push = () => { if (current.trim()) out.push(current.trim()); current = ''; };
+  for (const paragraph of value.split(/\n{2,}/)) {
+    const piece = `${paragraph}\n\n`;
+    if (current.length + piece.length <= size) { current += piece; continue; }
+    push();
+    if (piece.length <= size) { current = piece; continue; }
+    for (const sentence of paragraph.split(/(?<=[。！？!?；;\n])/)) {
+      if (current.length + sentence.length <= size) current += sentence;
+      else {
+        push();
+        if (sentence.length <= size) current = sentence;
+        else for (let i = 0; i < sentence.length; i += size) out.push(sentence.slice(i, i + size));
+      }
+    }
+    current += '\n\n';
+  }
+  push();
+  return out.length ? out : [value];
 }
 
 /** Extensions the QQ SDK sends as an inline image instead of a generic file. */
@@ -267,18 +310,30 @@ export class QQRemote {
   async send(target, text) {
     const bot = this.bot;
     if (!bot) throw new Error('QQ 机器人当前未连接');
-    let lastError;
-    for (const part of chunks(text)) {
-      try { await bot.sendText(target, part); }
-      catch (error) {
-        lastError = error;
-        if (target.msgId) {
+    const plain = toPlainText(text);
+    const parts = chunks(plain);
+    for (let index = 0; index < parts.length; index++) {
+      const part = parts[index];
+      let lastError;
+      let delivered = false;
+      // One retry per part: QQ occasionally drops a send without a persistent error.
+      for (let attempt = 0; attempt < 2 && !delivered; attempt++) {
+        try {
+          await bot.sendText(target, part);
+          delivered = true;
+        } catch (error) {
+          lastError = error;
           // Reply windows expire. The bound owner can still receive proactive messages.
-          try { await bot.sendText({ scope: 'c2c', targetId: this.ownerOpenid }, part); lastError = null; }
-          catch (pushError) { lastError = pushError; }
+          if (target.msgId) {
+            try { await bot.sendText({ scope: 'c2c', targetId: this.ownerOpenid }, part); delivered = true; lastError = null; }
+            catch (pushError) { lastError = pushError; }
+          }
+          if (!delivered) await new Promise((resolve) => setTimeout(resolve, 800 * (attempt + 1)));
         }
-        if (lastError) throw lastError;
       }
+      if (!delivered && lastError) throw lastError;
+      // Keep multi-part results under QQ's per-chat rate limits.
+      if (index < parts.length - 1) await new Promise((resolve) => setTimeout(resolve, 300));
     }
   }
 
@@ -317,9 +372,37 @@ export class QQRemote {
         '也可以发截图/图片（可附一句文字），Whale 会一并派发。',
         '/tasks 查看最近事项（编号、状态、目录）',
         '/continue T-3 补充要求 —— 不经过助手，直接把要求并入已有事项并复用原会话',
+        '/tail T-3 查看任务最近进展',
+        '/cancel T-3 取消任务；/retry T-3 重新排队',
+        '/pause 暂停队列；/resume 继续队列',
         '/status 查看未结束事项',
         '/help 查看本说明',
       ].join('\n'));
+      return;
+    }
+    if (text === '/pause' || text === '/暂停') {
+      const result = await this.onMessage({ action: 'pause' });
+      await this.send(target, result?.message ?? '队列已暂停。');
+      return;
+    }
+    if (text === '/resume' || text === '/继续队列' || text === '/继续') {
+      const result = await this.onMessage({ action: 'resume' });
+      await this.send(target, result?.message ?? '队列已继续。');
+      return;
+    }
+    const taskCommand = /^\/(cancel|stop|retry|tail)\s+(T-\d+)$/i.exec(text);
+    if (taskCommand) {
+      const action = taskCommand[1].toLowerCase() === 'stop' ? 'cancel' : taskCommand[1].toLowerCase();
+      try {
+        const result = await this.onMessage({ action, taskId: taskCommand[2] });
+        await this.send(target, result?.message ?? '已处理。');
+      } catch (error) {
+        await this.send(target, `操作失败：${error?.message ?? error}`).catch(() => {});
+      }
+      return;
+    }
+    if (/^\/(cancel|stop|retry|tail)\b/i.test(text)) {
+      await this.send(target, '用法：/cancel T-3、/retry T-3、/tail T-3。用 /tasks 查看编号。');
       return;
     }
     if (text === '/status' || text === '进度') {

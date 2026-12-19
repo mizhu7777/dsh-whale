@@ -17,6 +17,23 @@ function invalid(message) {
   return error;
 }
 
+/** Normalized identity of a request for duplicate detection (text + attached images). */
+function promptKey(text, images) {
+  const body = String(text ?? '').replace(/\s+/g, ' ').trim().toLowerCase();
+  const imageIds = Array.isArray(images) ? images.map((item) => String(item?.id ?? '')).sort().join(',') : '';
+  return `${body}|${imageIds}`;
+}
+
+const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
+const STALL_AFTER_MS = 30 * 60 * 1000;
+const TRANSIENT_RETRY_DELAY_MS = 30 * 1000;
+
+/** Errors worth one automatic retry; quota and request errors are not. */
+function isTransientFailure(error) {
+  const text = `${error?.message ?? error}`;
+  return /429|rate.?limit|too many requests|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|fetch failed|socket hang up|network|Token Plan/i.test(text);
+}
+
 /** Human-readable marker appended to a feed item that carried pasted images. */
 function imagesSuffix(images) {
   if (!Array.isArray(images) || images.length === 0) return '';
@@ -57,7 +74,7 @@ function asResult(value) {
 }
 
 export class WhaleCore {
-  constructor({ stateDir, defaultWorkspace, adapter, maxParallel = 2, now = () => Date.now(), logger = console }) {
+  constructor({ stateDir, defaultWorkspace, adapter, maxParallel = 2, now = () => Date.now(), retryDelayMs = TRANSIENT_RETRY_DELAY_MS, logger = console }) {
     if (!stateDir || !defaultWorkspace) throw new Error('stateDir and defaultWorkspace are required');
     if (!adapter || typeof adapter.run !== 'function') throw new Error('Whale requires a session driver');
     this.stateDir = path.resolve(stateDir);
@@ -65,6 +82,7 @@ export class WhaleCore {
     this.defaultWorkspace = path.resolve(defaultWorkspace);
     this.adapter = adapter;
     this.maxParallel = Math.max(1, Math.min(8, Number.isInteger(maxParallel) ? maxParallel : 2));
+    this.retryDelayMs = Number.isInteger(retryDelayMs) && retryDelayMs >= 0 ? retryDelayMs : TRANSIENT_RETRY_DELAY_MS;
     this.now = now;
     this.logger = logger;
     this.state = defaultState(this.defaultWorkspace, this.maxParallel);
@@ -77,6 +95,10 @@ export class WhaleCore {
   init() {
     fs.mkdirSync(this.stateDir, { recursive: true });
     fs.mkdirSync(this.defaultWorkspace, { recursive: true });
+    if (!this.stallTimer) {
+      this.stallTimer = setInterval(() => { void this.checkStalls(); }, 60_000);
+      this.stallTimer.unref?.();
+    }
     if (!fs.existsSync(this.stateFile)) {
       this.state = defaultState(this.defaultWorkspace, this.maxParallel);
       this.writeAtomic(JSON.stringify(this.state, null, 2));
@@ -143,6 +165,7 @@ export class WhaleCore {
   dispose() {
     if (this.disposed) return;
     this.disposed = true;
+    if (this.stallTimer) { clearInterval(this.stallTimer); this.stallTimer = undefined; }
     // Tasks own ordinary DSH sessions outside this plugin's dispose scope.
     // Cancel their turns before a reload marks them failed, otherwise a retry
     // could run a second agent against the same files while the old one is
@@ -247,6 +270,22 @@ export class WhaleCore {
     const live = Object.values(this.state.tasks).filter((task) => ['queued', 'starting', 'running'].includes(task.status));
     if (live.length >= MAX_TASKS) throw invalid('队列中未完成的事项过多，请先处理已有事项。');
 
+    // A resend inside ten minutes is the same request, not a new task: dispatch
+    // twice only when the first attempt failed, was cancelled, or the window passed.
+    const key = promptKey(prompt, images);
+    const duplicate = Object.values(this.state.tasks).find((task) => {
+      if (!task || ['failed', 'cancelled'].includes(task.status)) return false;
+      const createdAt = task.createdAt ?? 0;
+      if (this.now() - createdAt > DUPLICATE_WINDOW_MS) return false;
+      const original = String(task.prompt ?? '').split('\n\n后续补充：')[0];
+      return promptKey(original, task.images) === key;
+    });
+    if (duplicate) {
+      this.appendFeed('whale', `这个需求刚才已派发为 ${duplicate.id}「${duplicate.title}」，没有重复新建。`, duplicate.id, 'notice');
+      await this.save();
+      return { ...this.snapshot(), duplicateId: duplicate.id };
+    }
+
     const id = `T-${this.state.nextTaskId++}`;
     const at = this.now();
     const task = {
@@ -266,13 +305,16 @@ export class WhaleCore {
     }
     if (Array.isArray(images) && images.length) task.images = structuredClone(images);
     this.state.tasks[id] = task;
+    const queued = Object.values(this.state.tasks).filter((item) => item.status === 'queued');
+    const waiting = this.state.paused || this.activeCount() >= this.state.maxParallel;
+    const queuePosition = waiting ? queued.length : undefined;
     this.appendFeed('user', prompt + imagesSuffix(images), id, 'request');
     if (prepared?.warning) {
       this.appendFeed('whale', `Whale 助手未能完成执行简报，已按原始需求派发：${String(prepared.warning).slice(0, 500)}`, id, 'notice');
     }
     await this.save();
     void this.pump();
-    return { ...this.snapshot(), submittedId: id };
+    return { ...this.snapshot(), submittedId: id, ...(queuePosition ? { queuePosition } : {}) };
   }
 
   async saveSettings({ assistantModel, taskModel } = {}) {
@@ -294,6 +336,26 @@ export class WhaleCore {
     return Object.values(this.state.tasks).filter((task) => task.status === 'starting' || task.status === 'running').length;
   }
 
+  /** Tell the user once per window when a running task has shown no state change for 30 minutes. */
+  async checkStalls() {
+    if (this.disposed) return;
+    const now = this.now();
+    let changed = false;
+    for (const task of Object.values(this.state.tasks)) {
+      if (task.status !== 'running' && task.status !== 'starting') continue;
+      const since = task.startedAt ?? task.updatedAt ?? task.createdAt ?? now;
+      const minutes = Math.round((now - since) / 60_000);
+      if (now - since < STALL_AFTER_MS) continue;
+      if (now - (task.stallNotifiedAt ?? 0) < STALL_AFTER_MS) continue;
+      task.stallNotifiedAt = now;
+      task.stalled = true;
+      changed = true;
+      this.appendFeed('whale', `任务「${task.title}」已运行约 ${minutes} 分钟没有新的状态变化，可能卡住了。用 /tail ${task.id} 看最近进展，或用 /cancel ${task.id} 取消。`, task.id, 'notice');
+    }
+    if (!changed) return;
+    try { await this.saveFinal(); } catch (error) { this.logger.warn?.('[whale] stall save failed:', error?.message ?? error); }
+  }
+
   async pump() {
     if (this.disposed || this.pumping) return;
     this.pumping = true;
@@ -301,7 +363,7 @@ export class WhaleCore {
       let changed = false;
       while (!this.disposed && !this.state.paused && this.activeCount() < this.state.maxParallel) {
         const next = Object.values(this.state.tasks)
-          .filter((task) => task.status === 'queued')
+          .filter((task) => task.status === 'queued' && (task.availableAt ?? 0) <= this.now())
           .sort((a, b) => a.createdAt - b.createdAt || a.id.localeCompare(b.id))[0];
         if (!next) break;
         next.status = 'starting';
@@ -361,16 +423,27 @@ export class WhaleCore {
         const lateCancel = task.cancelRequested === true;
         task.status = 'done';
         task.summary = summary;
+        if (Array.isArray(result.deliverables) && result.deliverables.length) {
+          task.deliverables = result.deliverables
+            .filter((item) => item && typeof item.path === 'string')
+            .slice(0, 20)
+            .map((item) => ({ path: path.resolve(task.workdir, item.path), description: String(item.description ?? '').slice(0, 200) }));
+        }
         task.acceptedAt = at;
         task.autoAccepted = true;
         task.error = undefined;
         task.endedAt = at;
         task.updatedAt = at;
         delete task.cancelRequested;
+        delete task.stalled;
+        delete task.stallNotifiedAt;
         if (lateCancel) {
           this.appendFeed('whale', `取消请求到达时「${task.title}」已执行完成，结果已保留。`, task.id, 'notice');
         }
-        this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}`, task.id, 'result');
+        const delivered = task.deliverables?.length
+          ? `\n\n交付物：\n${task.deliverables.map((item) => `- ${item.path}`).join('\n')}`
+          : '';
+        this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}${delivered}`, task.id, 'result');
       } else if (task.cancelRequested || result.outcome === 'aborted') {
         this.markCancelled(task, at);
       } else {
@@ -380,14 +453,31 @@ export class WhaleCore {
       const at = this.now();
       if (task.cancelRequested) {
         this.markCancelled(task, at);
+      } else if (isTransientFailure(error) && (task.autoRetryCount ?? 0) < 1) {
+        // One automatic retry for a transient failure (429/network/timeout).
+        // The task returns to the queue after a short delay instead of
+        // surfacing a failure the user cannot act on from a phone.
+        task.autoRetryCount = (task.autoRetryCount ?? 0) + 1;
+        task.status = 'queued';
+        task.availableAt = at + this.retryDelayMs;
+        task.error = undefined;
+        task.updatedAt = at;
+        const reason = String(error?.message ?? error).slice(0, 200);
+        this.appendFeed('whale', `任务「${task.title}」遇到临时错误（${reason}），已安排在 30 秒后自动重试一次。`, task.id, 'retry');
+        this.logger.warn?.(`[whale] task ${task.id} transient failure, retrying once: ${reason}`);
+        const timer = setTimeout(() => { if (!this.disposed) void this.pump(); }, this.retryDelayMs + 50);
+        timer.unref?.();
       } else {
         task.status = 'failed';
         task.error = String(error?.message ? error.message : error).slice(0, 2000);
         this.appendFeed('whale', `任务「${task.title}」未能完成：${task.error}`, task.id, 'error');
       }
-      task.endedAt = at;
-      task.updatedAt = at;
-      if (!task.cancelRequested) this.logger.warn?.(`[whale] task ${task.id} failed: ${task.error}`);
+      if (task.status !== 'queued') {
+        task.endedAt = at;
+        task.updatedAt = at;
+        delete task.stalled;
+        if (!task.cancelRequested) this.logger.warn?.(`[whale] task ${task.id} failed: ${task.error}`);
+      }
     } finally {
       // A reload can land between the final turn and this write; dropping the
       // terminal state here would make the task look unfinished on restart.
@@ -410,6 +500,8 @@ export class WhaleCore {
     task.updatedAt = at;
     delete task.cancelRequested;
     delete task.pendingFollowUp;
+    delete task.stalled;
+    delete task.stallNotifiedAt;
     this.appendFeed('whale', text, task.id, 'notice');
   }
 
@@ -455,6 +547,10 @@ export class WhaleCore {
     delete task.acceptedAt;
     delete task.endedAt;
     delete task.cancelRequested;
+    delete task.stalled;
+    delete task.stallNotifiedAt;
+    delete task.availableAt;
+    delete task.autoRetryCount;
     this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
     await this.save();
     void this.pump();
@@ -515,6 +611,10 @@ export class WhaleCore {
     delete task.endedAt;
     delete task.cancelRequested;
     delete task.pendingFollowUp;
+    delete task.stalled;
+    delete task.stallNotifiedAt;
+    delete task.availableAt;
+    delete task.autoRetryCount;
     task.updatedAt = at;
     this.appendFeed('whale', `已重新排队：${task.title}`, task.id, 'notice');
     await this.save();

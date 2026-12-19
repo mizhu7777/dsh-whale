@@ -274,3 +274,44 @@ test('QQ /continue merges into the named task without the assistant', async (t) 
   assert.equal(calls.length, 1);
   assert.match(sent.at(-1).text, /用法：\/continue T-3/);
 });
+test('outbound text is flattened from markdown and split without breaking sentences', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const { remote } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+
+  await remote.send({ scope: 'c2c', targetId: 'OWNER' },
+    '# 标题\n\n**重点** 内容\n\n| 名称 | 值 |\n| --- | --- |\n| a | 1 |');
+  assert.equal(sent[0].text.includes('#'), false);
+  assert.equal(sent[0].text.includes('**'), false);
+  assert.equal(sent[0].text.includes('|'), false);
+  assert.match(sent[0].text, /重点 内容/);
+  assert.match(sent[0].text, /a · 1/);
+
+  const before = sent.length;
+  await remote.send({ scope: 'c2c', targetId: 'OWNER' }, '这是一句完整的测试句。'.repeat(300));
+  const parts = sent.slice(before);
+  assert.ok(parts.length >= 2, 'long text is split');
+  for (const part of parts) assert.ok(part.text.length <= 1500, 'each part stays under the QQ length bound');
+});
+
+test('QQ task commands dispatch pause, cancel, retry, and tail actions', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return { message: `ok:${msg.action}` };
+  });
+  for (const [index, text] of ['/pause', '/resume', '/cancel T-3', '/retry T-3', '/tail T-3'].entries()) {
+    await remote.handleInbound({}, {
+      messageId: `cmd-${index}`, senderId: 'OWNER', content: text,
+      replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    });
+  }
+  assert.deepEqual(calls.map((item) => item.action), ['pause', 'resume', 'cancel', 'retry', 'tail']);
+  assert.equal(calls[2].taskId, 'T-3');
+  assert.match(sent.at(-1).text, /ok:tail/);
+});

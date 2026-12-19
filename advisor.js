@@ -17,6 +17,19 @@ const ADVISOR_SYSTEM = [
   '用简洁中文给出：1）发现的具体问题与依据；2）建议的下一步。无明显问题时仅回复 NO_CONCERNS。',
 ].join('\n');
 
+const ADVICE_MAX_CHARS = 2000;
+const CONSULT_TIMEOUT_MS = 5 * 60_000;
+const FINAL_REVIEW_TIMEOUT_MS = 90_000;
+
+/** Advisor consultation failures the main model can act on, in the user's language. */
+function failureText(error, timeoutMs) {
+  const code = error?.code ?? '';
+  if (code === 'ADVISOR_TIMEOUT') return `顾问在 ${Math.round(timeoutMs / 60000)} 分钟内没有答复，本轮请按自己的判断继续。`;
+  const message = String(error?.message ?? error);
+  if (/context|too long|overflow|token/i.test(message)) return '顾问上下文超出模型窗口，本轮没有返回建议，请自行判断。';
+  return `顾问调用失败（${message.slice(0, 160)}），本轮请自行判断。`;
+}
+
 function plainText(message) {
   if (!message || !Array.isArray(message.content)) return '';
   return message.content.filter((b) => b && b.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n').trim();
@@ -62,9 +75,11 @@ export class Advisor {
     this.file = path.join(stateDir, 'advisor.json');
     this.getCatalog = getCatalog;
     this.logger = logger;
-    this.settings = { sessions: {} };
+    this.settings = { sessions: {}, defaults: null };
     this.periodicSteps = new Map();
     this.reviewing = new Set();
+    this.lastReviews = new Map();
+    this.finalReviewedTurns = new Set();
     this.persistChain = Promise.resolve();
   }
 
@@ -73,13 +88,17 @@ export class Advisor {
     try {
       const loaded = JSON.parse(await fsp.readFile(this.file, 'utf8'));
       if (loaded && typeof loaded === 'object' && loaded.sessions && typeof loaded.sessions === 'object') {
-        this.settings = { sessions: loaded.sessions };
+        this.settings = {
+          sessions: loaded.sessions,
+          defaults: loaded.defaults && typeof loaded.defaults === 'object' ? loaded.defaults : null,
+        };
       }
     } catch (error) {
       if (error?.code !== 'ENOENT') this.logger.warn?.('[whale] advisor settings could not be read:', error?.message ?? error);
     }
     this.registerTool();
     this.ctx.on('agent/pre-step', ({ agent, step, signal }, next) => this.beforeStep({ agent, step, signal }, next), { global: true });
+    this.ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => { void this.finalReview(agent, turn, signal); }, { global: true });
   }
 
   async persist() {
@@ -90,7 +109,51 @@ export class Advisor {
 
   get(sessionId) {
     const raw = this.settings.sessions[sessionId];
-    return raw ? { ...defaultAdvisor(), ...raw } : defaultAdvisor();
+    const base = raw ? { ...defaultAdvisor(), ...raw } : this.defaultConfig();
+    const last = this.lastReviews.get(sessionId);
+    return last ? { ...base, lastReview: last } : base;
+  }
+
+  /** New conversations inherit these defaults when the user turned them on. */
+  defaultConfig() {
+    const defaults = this.settings.defaults;
+    if (!defaults || defaults.enabled !== true) return defaultAdvisor();
+    return {
+      ...defaultAdvisor(),
+      mode: defaults.mode ?? 'on-demand',
+      everySteps: defaults.everySteps ?? 5,
+      model: defaults.model ?? null,
+    };
+  }
+
+  getDefaults() {
+    return this.settings.defaults ?? { enabled: false, mode: 'on-demand', everySteps: 5, model: null };
+  }
+
+  async setDefaults(patch = {}) {
+    const run = this.persistChain.then(async () => {
+      const previous = this.settings.defaults;
+      const catalog = await this.getCatalog();
+      const next = normalizeAdvisor(
+        { ...this.getDefaults(), ...patch, enabled: patch.enabled ?? this.getDefaults().enabled },
+        this.defaultConfig(),
+        catalog,
+      );
+      this.settings.defaults = {
+        enabled: patch.enabled === undefined ? this.getDefaults().enabled : Boolean(patch.enabled),
+        mode: next.mode,
+        everySteps: next.everySteps,
+        model: next.model,
+      };
+      try { await this.persist(); } catch (error) { this.settings.defaults = previous; throw error; }
+      return this.getDefaults();
+    });
+    this.persistChain = run.catch(() => {});
+    return run;
+  }
+
+  recordReview(sessionId, outcome, detail = {}) {
+    this.lastReviews.set(sessionId, { at: Date.now(), outcome, ...detail });
   }
 
   async set(sessionId, patch) {
@@ -118,10 +181,11 @@ export class Advisor {
   buildAdvice(result) {
     const trimmed = String(result ?? '').trim();
     if (!trimmed || /^NO_CONCERNS[.!。]?$/i.test(trimmed)) return '';
-    return trimmed.slice(0, 12000);
+    if (trimmed.length <= ADVICE_MAX_CHARS) return trimmed;
+    return `${trimmed.slice(0, ADVICE_MAX_CHARS)}\n\n（建议已截断，仅保留前 ${ADVICE_MAX_CHARS} 字。）`;
   }
 
-  async consult(session, route, question, signal, pending = []) {
+  async consult(session, route, question, signal, pending = [], timeoutMs = CONSULT_TIMEOUT_MS) {
     if (!route) throw new Error('未选择可用的顾问模型。');
     const events = session.snapshotEvents ? session.snapshotEvents() : [];
     // During agent/pre-step the claimed messages (and the runtime context the
@@ -132,22 +196,33 @@ export class Advisor {
     if (!transcript) return '';
     const prompt = `${question ? `主模型希望你重点审查：\n${String(question).slice(0, 2000)}\n\n` : ''}当前对话记录：\n${transcript}`;
     let reply = '';
-    for await (const chunk of this.ctx.llm.stream({
+    const timeout = AbortSignal.timeout(timeoutMs);
+    const combined = signal ? AbortSignal.any([signal, timeout]) : timeout;
+    try {
+      for await (const chunk of this.ctx.llm.stream({
       provider: route.provider,
       model: route.model,
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
       system: ADVISOR_SYSTEM,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
       maxTokens: 1200,
-      ...(signal ? { signal } : {}),
+      signal: combined,
     })) {
-      if (chunk.type === 'text-delta') reply += chunk.text;
-      if (chunk.type === 'finish') {
-        if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
-          throw new Error(chunk.reason.failure?.message || `顾问请求${chunk.reason.kind === 'aborted' ? '被中止' : '失败'}`);
+        if (chunk.type === 'text-delta') reply += chunk.text;
+        if (chunk.type === 'finish') {
+          if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
+            throw new Error(chunk.reason.failure?.message || `顾问请求${chunk.reason.kind === 'aborted' ? '被中止' : '失败'}`);
+          }
+          if (chunk.reason.kind !== 'stop') throw new Error(`顾问响应未正常结束（${chunk.reason.kind}）`);
         }
-        if (chunk.reason.kind !== 'stop') throw new Error(`顾问响应未正常结束（${chunk.reason.kind}）`);
       }
+    } catch (error) {
+      if (timeout.aborted && !(signal?.aborted)) {
+        const timeoutError = new Error(`顾问在 ${Math.round(timeoutMs / 60000)} 分钟内没有答复`);
+        timeoutError.code = 'ADVISOR_TIMEOUT';
+        throw timeoutError;
+      }
+      throw error;
     }
     return reply.replace(/^<advisor-review>|<\/advisor-review>$/g, '').trim();
   }
@@ -186,9 +261,16 @@ export class Advisor {
         advisor.reviewing.add(agent.id);
         try {
           const raw = await advisor.consult(agent.session, cfg.model, typeof args.question === 'string' ? args.question : '', exec.signal);
-          return raw && !/^NO_CONCERNS[.!。]?$/i.test(raw)
-            ? { status: 'ok', advice: raw }
-            : { status: '顾问没有发现需要补充的问题。', advice: '' };
+          const advice = advisor.buildAdvice(raw);
+          if (!advice) {
+            advisor.recordReview(agent.id, 'no-concerns');
+            return { status: '顾问没有发现需要补充的问题。', advice: '' };
+          }
+          advisor.recordReview(agent.id, 'advice', { chars: advice.length });
+          return { status: 'ok', advice };
+        } catch (error) {
+          advisor.recordReview(agent.id, 'failed', { error: String(error?.message ?? error).slice(0, 200) });
+          return { status: failureText(error, CONSULT_TIMEOUT_MS), advice: '' };
         } finally {
           advisor.reviewing.delete(agent.id);
         }
@@ -214,7 +296,8 @@ export class Advisor {
     try {
       const raw = await this.consult(session, cfg.model, '', signal, decision.messages);
       const advice = this.buildAdvice(raw);
-      if (!advice) return decision;
+      if (!advice) { this.recordReview(agent.id, 'no-concerns'); return decision; }
+      this.recordReview(agent.id, 'advice', { chars: advice.length });
       // Source remains user-role, tagged clearly so people do not mistake it
       // for their own message; it is advice only and carries no authority.
       const msg = Object.freeze({
@@ -227,7 +310,48 @@ export class Advisor {
       return { ...decision, messages: [...decision.messages, msg] };
     } catch (error) {
       if (!signal?.aborted) this.logger.warn?.('[whale] periodic advisor review failed:', error?.message ?? error);
+      if (!signal?.aborted) this.recordReview(agent.id, 'failed', { error: String(error?.message ?? error).slice(0, 200) });
       return decision;
+    } finally {
+      this.reviewing.delete(agent.id);
+    }
+  }
+
+  /**
+   * Delivery-time review. DSH's `agent/turn-stopping` cannot veto delivery, so
+   * the advice is appended to the conversation right after the turn closes:
+   * visible to the user and present in history for the next model request.
+   */
+  async finalReview(agent, turn, signal) {
+    const session = agent?.session;
+    if (!session) return;
+    if (session.header?.origin === 'subagent' || session.header?.delegationDepth > 0) return;
+    const cfg = this.get(agent.id);
+    if (cfg.mode !== 'periodic' || !cfg.model) return;
+    const key = `${agent.id}:${turn}`;
+    if (this.finalReviewedTurns.has(key) || this.reviewing.has(agent.id)) return;
+    this.finalReviewedTurns.add(key);
+    if (this.finalReviewedTurns.size > 200) this.finalReviewedTurns.delete(this.finalReviewedTurns.values().next().value);
+    this.reviewing.add(agent.id);
+    try {
+      const raw = await this.consult(
+        session, cfg.model,
+        '这是交付前审阅：检查主模型即将交付的最终回复是否满足用户要求、是否有未验证的断言、遗漏或明显风险。',
+        undefined, [], FINAL_REVIEW_TIMEOUT_MS,
+      );
+      const advice = this.buildAdvice(raw);
+      if (!advice) { this.recordReview(agent.id, 'no-concerns', { final: true }); return; }
+      this.recordReview(agent.id, 'advice', { final: true, chars: advice.length });
+      if (signal?.aborted) return;
+      session.append('user/message', {
+        id: randomUUID(),
+        role: 'user',
+        content: [{ type: 'text', text: `[Whale 顾问 · 交付审阅（不是你本人发的消息，仅为建议）]\n${advice}` }],
+        source: { kind: 'user' },
+      }, { surfaceOp: 'append' });
+    } catch (error) {
+      this.recordReview(agent.id, 'failed', { final: true, error: String(error?.message ?? error).slice(0, 200) });
+      this.logger.warn?.('[whale] final advisor review failed:', error?.message ?? error);
     } finally {
       this.reviewing.delete(agent.id);
     }

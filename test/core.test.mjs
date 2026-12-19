@@ -361,3 +361,65 @@ test('pasted images are stored on the task, shown in the feed, and forwarded on 
   assert.equal(adapter.continuations[0].images.length, 1);
   assert.equal(adapter.continuations[0].images[0].path, 'C:/tmp/a.png');
 });
+
+test('the same request inside ten minutes reuses the existing task instead of dispatching twice', async (t) => {
+  const { core, adapter } = await makeCore();
+  t.after(() => core.dispose());
+  const first = await core.submit({ text: '写一个测试文件' });
+  const second = await core.submit({ text: ' 写一个测试文件 ' });
+  assert.equal(first.submittedId, 'T-1');
+  assert.equal(second.duplicateId, 'T-1');
+  assert.equal(second.submittedId, undefined);
+  assert.equal(Object.keys(core.state.tasks).length, 1);
+  assert.equal(adapter.calls.length, 1);
+  assert.ok(core.snapshot().feed.some((item) => item.kind === 'notice' && /没有重复新建/.test(item.text)));
+});
+
+test('the queue position is reported while a task has to wait', async (t) => {
+  const { core } = await makeCore(new FakeAdapter(), { maxParallel: 1 });
+  t.after(() => core.dispose());
+  await core.pause();
+  const first = await core.submit({ text: '第一个任务' });
+  const second = await core.submit({ text: '第二个任务' });
+  assert.equal(first.queuePosition, 1);
+  assert.equal(second.queuePosition, 2);
+});
+
+test('a transient failure is retried once automatically', async (t) => {
+  let attempts = 0;
+  const adapter = {
+    async run() {
+      attempts += 1;
+      if (attempts === 1) throw new Error('429 rate limit: Token Plan 用量上限');
+      return { outcome: 'completed', summary: 'retry ok' };
+    },
+    async continue() { throw new Error('not used'); },
+    cancel() {},
+  };
+  const { core } = await makeCore(adapter, { maxParallel: 1, retryDelayMs: 50 });
+  t.after(() => core.dispose());
+  await core.submit({ text: '会自动重试的任务' });
+  await waitFor(() => core.snapshot().tasks[0].status === 'done', 'auto retry');
+  const task = core.snapshot().tasks[0];
+  assert.equal(task.attempts, 0, 'manual attempts stay untouched');
+  assert.equal(task.autoRetryCount, 1);
+  assert.match(task.summary, /retry ok/);
+  assert.ok(core.snapshot().feed.some((item) => item.kind === 'retry' && /自动重试/.test(item.text)));
+});
+
+test('a long-running task without state changes is reported once as possibly stalled', async (t) => {
+  let now = 1_000_000;
+  const adapter = new FakeAdapter();
+  const { core } = await makeCore(adapter, { maxParallel: 1, now: () => now });
+  t.after(() => core.dispose());
+  await core.submit({ text: '可能卡住的任务' });
+  await waitFor(() => core.snapshot().tasks[0].status === 'running', 'running');
+  now += 31 * 60 * 1000;
+  await core.checkStalls();
+  const task = core.snapshot().tasks[0];
+  assert.equal(task.stalled, true);
+  const notices = core.snapshot().feed.filter((item) => item.kind === 'notice' && /可能卡住了/.test(item.text));
+  assert.equal(notices.length, 1);
+  await core.checkStalls();
+  assert.equal(core.snapshot().feed.filter((item) => item.kind === 'notice' && /可能卡住了/.test(item.text)).length, 1);
+});

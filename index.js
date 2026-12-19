@@ -96,12 +96,18 @@ function assistantText(message) {
 function readOutcome(events) {
   let summary = '';
   let lastEnd;
+  const deliverables = [];
   for (const event of events) {
     if (event.type === 'assistant/message') {
       const text = assistantText(event.data?.message);
       if (text) summary = text;
     } else if (event.type === 'turn/end') {
       lastEnd = event.data?.reason;
+    } else if (event.type === 'deliverables/presented') {
+      for (const file of event.data?.files ?? []) {
+        const filePath = typeof file?.path === 'string' ? file.path.trim() : '';
+        if (filePath) deliverables.push({ path: filePath, description: String(file.description ?? '').slice(0, 200) });
+      }
     }
   }
   if (lastEnd && lastEnd.kind !== 'completed') {
@@ -113,7 +119,7 @@ function readOutcome(events) {
         : `执行未正常结束（${lastEnd.kind}）。`;
     return { outcome: 'failed', error };
   }
-  return { outcome: 'completed', summary };
+  return { outcome: 'completed', summary, ...(deliverables.length ? { deliverables: deliverables.slice(0, 20) } : {}) };
 }
 
 function json(res, status, value) {
@@ -397,8 +403,11 @@ function createApiHandler(ctx, core, runtime) {
           const cfg = runtime.advisor.get(sessionId);
           const catalog = await readCatalog(ctx);
           cfg.model = normalizeRoute(cfg.model, catalog);
-          return json(res, 200, { sessionId, ...cfg, catalog: publicCatalog(catalog) });
+          return json(res, 200, {
+            sessionId, ...cfg, defaults: runtime.advisor.getDefaults(), catalog: publicCatalog(catalog),
+          });
         }
+        case 'advisor-defaults-set': return json(res, 200, await runtime.advisor.setDefaults(input));
         case 'advisor-set': {
           const sessionId = String(input.sessionId ?? '').trim();
           if (!sessionId) return json(res, 400, { error: '缺少对话 ID。' });
@@ -626,8 +635,24 @@ function registerHistoryTool(ctx) {
   }), 'whale: history tool');
 }
 
-/** QQ actions: status/list/continue are deterministic; everything else goes to the assistant. */
-export function createQQMessageHandler(core, assistant) {
+/** Read the last visible messages of one Whale task session (host-privileged, task-owned only). */
+async function readTaskTail(ctx, task, limit = 5) {
+  const sessionQuery = ctx.get('sessionQuery');
+  if (typeof sessionQuery?.readSession !== 'function') throw new Error('当前 DSH 没有可用的 sessionQuery 服务。');
+  if (!task.sessionId) throw new Error('这个任务还没有执行会话。');
+  const snapshot = await sessionQuery.readSession(task.sessionId);
+  const messages = historyMessages(snapshot.events);
+  if (!messages.length) return '（任务会话里还没有可读的文字记录）';
+  return messages.slice(-limit).map((item) => {
+    const body = item.text.length > 300 ? `${item.text.slice(0, 300)}…` : item.text;
+    return `[${isoMinute(item.time)}] ${item.who}：${body}`;
+  }).join('\n');
+}
+
+/** QQ actions: status/list/continue/pause/resume/cancel/retry/tail are deterministic. */
+export function createQQMessageHandler(core, assistant, options = {}) {
+  const readTail = options.readTail ?? (async () => { throw new Error('历史会话读取不可用。'); });
+  const taskOf = (id) => core.state.tasks[String(id ?? '').trim()];
   return async (message) => {
     if (message.action === 'status') {
       return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status));
@@ -649,6 +674,32 @@ export function createQQMessageHandler(core, assistant) {
         return { message: notice };
       } catch (error) {
         return { message: `未能并入 ${taskId}：${error?.message ?? error}` };
+      }
+    }
+    if (message.action === 'pause') {
+      await core.pause();
+      return { message: '队列已暂停；正在跑的任务会跑完，新任务先排队。用 /resume 继续。' };
+    }
+    if (message.action === 'resume') {
+      await core.resume();
+      return { message: '队列已继续。' };
+    }
+    if (message.action === 'cancel' || message.action === 'retry' || message.action === 'tail') {
+      const task = taskOf(message.taskId);
+      if (!task) return { message: `没有找到事项 ${message.taskId}。用 /tasks 查看编号。` };
+      try {
+        if (message.action === 'cancel') {
+          await core.cancelTask(task.id);
+          return { message: `已取消 ${task.id}「${task.title}」。` };
+        }
+        if (message.action === 'retry') {
+          await core.retryTask(task.id);
+          return { message: `已重新排队 ${task.id}「${task.title}」。` };
+        }
+        const tail = await readTail(task);
+        return { message: `${task.id}「${task.title}」最近进展：\n${tail}` };
+      } catch (error) {
+        return { message: `${task.id} 操作失败：${error?.message ?? error}` };
       }
     }
     return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
@@ -736,7 +787,7 @@ export function apply(ctx, config = {}) {
   const qq = new QQRemote({
     stateDir,
     logger: ctx.logger ?? console,
-    onMessage: createQQMessageHandler(core, assistant),
+    onMessage: createQQMessageHandler(core, assistant, { readTail: (task) => readTaskTail(ctx, task) }),
   });
   const runtime = {
     assistant, advisor, qq, stateDir,
@@ -753,8 +804,12 @@ export function apply(ctx, config = {}) {
     // Task outcomes are pushed to the owner. Direct assistant replies are
     // returned to a QQ caller by handleInbound itself; a web reply has no QQ
     // recipient. Only task-scoped feed items are therefore notifications.
-    if (item.role === 'whale' && item.taskId && (item.kind === 'result' || item.kind === 'error')) {
-      void qq.notify(item.text).catch(() => {});
+    if (item.role === 'whale' && item.taskId && ['result', 'error', 'retry'].includes(item.kind)) {
+      // Failures never forward raw internal errors to QQ; the panel keeps the details.
+      const text = item.kind === 'error'
+        ? `「${core.state.tasks[item.taskId]?.title ?? item.taskId}」执行失败。用 /tail ${item.taskId} 看最近进展，或 /retry ${item.taskId} 重试。`
+        : item.text;
+      void qq.notify(text).catch(() => {});
     }
   }), 'whale: QQ notifications');
   ctx.effect(() => () => { void qq.dispose(); }, 'whale: QQ lifecycle');

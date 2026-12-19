@@ -71,7 +71,8 @@ test('periodic advisor reviews the input starting this step, reads assistant mes
 
   const first = await advisor.beforeStep({ agent, step: 2, signal: controller.signal }, async () => ({ kind: 'enter', messages: pending }));
   assert.equal(requests.length, 1);
-  assert.equal(requests[0].signal, controller.signal);
+  assert.ok(requests[0].signal instanceof AbortSignal, 'consultation forwards an abortable signal');
+  assert.equal(requests[0].signal.aborted, false);
   const prompt = requests[0].messages[0].content[0].text;
   assert.match(prompt, /用户\/输入：旧目标/);
   assert.match(prompt, /主模型：旧回答/);
@@ -117,4 +118,54 @@ test('advisor settings roll back in memory when persistence fails', async () => 
   advisor.settings.sessions.s1 = previous;
   await assert.rejects(() => advisor.set('s1', desired), /disk full/);
   assert.deepEqual(advisor.get('s1'), previous);
+});
+test('advice is capped with an explicit note and NO_CONCERNS yields nothing', () => {
+  const advisor = new Advisor({
+    ctx: { on() {}, get() {}, effect(fn) { fn(); }, llm: {} },
+    stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  assert.equal(advisor.buildAdvice('NO_CONCERNS'), '');
+  const capped = advisor.buildAdvice('x'.repeat(3000));
+  assert.ok(capped.length < 3000);
+  assert.match(capped, /建议已截断/);
+});
+
+test('new conversations inherit advisor defaults only when enabled', () => {
+  const advisor = new Advisor({
+    ctx: { on() {}, get() {}, effect(fn) { fn(); }, llm: {} },
+    stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.defaults = { enabled: true, mode: 'on-demand', everySteps: 7, model: { provider: 'p', model: 'm' } };
+  const cfg = advisor.get('fresh');
+  assert.equal(cfg.mode, 'on-demand');
+  assert.equal(cfg.everySteps, 7);
+  assert.deepEqual(cfg.model, { provider: 'p', model: 'm' });
+  advisor.settings.defaults = { enabled: false };
+  assert.equal(advisor.get('fresh').mode, 'off');
+});
+
+test('an on-demand consultation failure returns actionable text and records the outcome', async () => {
+  let registered;
+  const ctx = {
+    get: (name) => (name === 'tools' ? { register(definition) { registered = definition; return () => {}; } } : undefined),
+    on() {},
+    effect(fn) { fn(); },
+    llm: {
+      async *stream() {
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: '429 用量上限' } } };
+      },
+    },
+  };
+  const advisor = new Advisor({
+    ctx, stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.sessions.s1 = { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 };
+  advisor.registerTool();
+  const session = {
+    snapshotEvents: () => [{ type: 'user/message', data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }],
+  };
+  const result = await registered.execute({}, { agent: { id: 's1', session } });
+  assert.match(result.status, /顾问调用失败/);
+  assert.equal(result.advice, '');
+  assert.equal(advisor.get('s1').lastReview.outcome, 'failed');
 });

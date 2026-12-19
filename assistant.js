@@ -14,6 +14,7 @@ const SYSTEM = [
   '规则：',
   '- 先对照提供的“已有事项”（编号、状态、原始需求和最近结果，含工作目录 dir）与“已有 DSH 工作区”。如果本次消息是在补充、纠正、返工、追问同一项工作，或要求继续同一交付物、同一个项目/仓库里以前做过的事，必须用 continue 指向原事项的 taskId，不要新建任务。即使原事项已完成或已自动通过，也继续用它。',
   '- 仅当本次是新工作（不同目标或不同交付物），或原事项已取消且用户明确要求重新开始时，才用 dispatch 新建。',
+  '- 判断“同一件事”看交付物：用户明确要求一个新的、与已有事项不同的交付物（不同文件名、不同目录、不同目标物），即使主题相似（例如都是“写个小文件”），也用 dispatch 新建，不要并入旧事项。',
   '- 用户只说“继续那个项目 / 接着上次那个”时，用「已有事项」的 dir 与「已有 DSH 工作区」匹配出指的是哪一个；能唯一对上一个未取消事项就 continue；对不上就用 reply 问清，不要凭猜测 dispatch。',
   '- 一条用户消息只对应一个动作；只能使用已有事项列表里真实存在的 taskId。',
   '- 相关事项正在执行中（状态 running 或 starting）时，不要新建，也不要用 continue；用 reply 告诉用户该事项仍在进行，请等它完成。',
@@ -242,9 +243,15 @@ export class WhaleAssistant {
         ...(warning ? { warning } : {}),
       },
     });
+    if (snapshot.duplicateId) {
+      const dup = this.core.state.tasks[snapshot.duplicateId];
+      const message = `这个需求刚才已派发为 ${snapshot.duplicateId}「${dup?.title ?? ''}」，没有重复新建。`;
+      return { action: 'reply', message, taskId: snapshot.duplicateId };
+    }
     const task = snapshot.submittedId ? this.core.state.tasks[snapshot.submittedId] : undefined;
+    const position = snapshot.queuePosition ? `（当前排队第 ${snapshot.queuePosition} 位）` : '';
     const message = task
-      ? `已交给 Whale 执行：${task.id}「${task.title}」。完成后把结果发你。`
+      ? `已交给 Whale 执行：${task.id}「${task.title}」${position}。完成后把结果发你。${warning ? '（助手分类失败，已按原话派发）' : ''}`
       : '已交给 Whale 执行，完成后把结果发你。';
     this.core.appendFeed('whale', message, task?.id, 'accepted');
     await this.core.save();
