@@ -99,6 +99,12 @@ function imagesSuffix(images) {
   return `\n\n[附带图片 ${images.length} 张：${names}]`;
 }
 
+function filesSuffix(files) {
+  if (!Array.isArray(files) || files.length === 0) return '';
+  const names = files.map((item) => String(item?.name ?? '').trim() || '文件').join('、');
+  return `\n\n[附带文件 ${files.length} 个：${names}]`;
+}
+
 function defaultSettings() {
   return {
     assistantModel: null,
@@ -317,7 +323,7 @@ export class WhaleCore {
     return () => { this.listeners.delete(listener); };
   }
 
-  async submit({ text, workdir, prepared, images = [] } = {}) {
+  async submit({ text, workdir, prepared, images = [], files = [] } = {}) {
     if (this.disposed) throw new Error('Whale is shutting down');
     if (typeof text !== 'string' || !text.trim()) throw invalid('请先写下要完成的任务。');
     const prompt = text.trim();
@@ -373,11 +379,12 @@ export class WhaleCore {
         }));
     }
     if (Array.isArray(images) && images.length) task.images = structuredClone(images);
+    if (Array.isArray(files) && files.length) task.files = structuredClone(files);
     this.state.tasks[id] = task;
     const queued = Object.values(this.state.tasks).filter((item) => item.status === 'queued');
     const waiting = this.state.paused || this.activeCount() >= this.state.maxParallel;
     const queuePosition = waiting ? queued.length : undefined;
-    this.appendFeed('user', prompt + imagesSuffix(images), id, 'request');
+    this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), id, 'request');
     if (prepared?.warning) {
       this.appendFeed('whale', `Whale 助手未能完成执行简报，已按原始需求派发：${String(prepared.warning).slice(0, 500)}`, id, 'notice');
     }
@@ -583,7 +590,7 @@ export class WhaleCore {
     this.appendFeed('whale', text, task.id, 'notice');
   }
 
-  async continueTask(id, { text, prepared, images = [] } = {}) {
+  async continueTask(id, { text, prepared, images = [], files = [] } = {}) {
     if (this.disposed) throw new Error('Whale is shutting down');
     const task = this.findTask(id);
     if (task.status === 'cancelled') throw invalid('这个事项已取消，不能继续。');
@@ -608,15 +615,21 @@ export class WhaleCore {
           text: combined,
           ...(brief ? { brief: [task.pendingFollowUp.brief, brief].filter(Boolean).join('\n\n').slice(0, 12000) } : {}),
           ...(images.length ? { images: [...(task.pendingFollowUp.images ?? []), ...images] } : {}),
+          ...(files.length ? { files: [...(task.pendingFollowUp.files ?? []), ...files] } : {}),
         };
       }
       task.updatedAt = at;
-      this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
+      this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), task.id, 'followup');
       await this.save();
       return { ...this.snapshot(), continuedId: task.id };
     }
     if (task.sessionId) {
-      task.pendingFollowUp = { text: prompt, at, ...(brief ? { brief } : {}), ...(images.length ? { images } : {}) };
+      task.pendingFollowUp = {
+        text: prompt, at,
+        ...(brief ? { brief } : {}),
+        ...(images.length ? { images } : {}),
+        ...(files.length ? { files } : {}),
+      };
     }
     task.status = 'queued';
     task.updatedAt = at;
@@ -630,7 +643,7 @@ export class WhaleCore {
     delete task.availableAt;
     delete task.autoRetryCount;
     delete task.checkResults;
-    this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
+    this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), task.id, 'followup');
     await this.save();
     void this.pump();
     return { ...this.snapshot(), continuedId: task.id };

@@ -54,6 +54,9 @@ function taskPrompt(task) {
     task.images?.length
       ? `\n用户附带的图片已随本条消息作为图片附件提供，原文件保存在：\n${task.images.map((item) => `- ${item.path}`).join('\n')}`
       : '',
+    task.files?.length
+      ? `\n用户附带的文件已保存在本机，可直接读取（语音文件需要先转写）：\n${task.files.map((item) => `- ${item.path}（${item.kind === 'voice' ? '语音' : '文件'}，${item.bytes} 字节）`).join('\n')}`
+      : '',
     '',
     '执行约定：',
     '- 直接完成目标，不要只给计划。需要工具时使用工具，把工作放在上述工作目录及其允许访问的范围内。',
@@ -75,6 +78,7 @@ function followUpPrompt(task, followUp) {
     `工作目录：${task.workdir}`,
     followUp.brief ? `\nWhale 助手整理的补充要求：\n${followUp.brief}` : '',
     followUp.images?.length ? '\n本次补充附带的图片已随这条消息提供。' : '',
+    followUp.files?.length ? `\n本次补充附带的文件：\n${followUp.files.map((item) => `- ${item.path}`).join('\n')}` : '',
     '\n本次新增要求：',
     followUp.text.trim(),
     '',
@@ -668,7 +672,11 @@ export function createQQMessageHandler(core, assistant, options = {}) {
       const taskId = String(message.taskId ?? '').trim();
       const text = String(message.text ?? '').trim();
       try {
-        await core.continueTask(taskId, { text, ...(message.images?.length ? { images: message.images } : {}) });
+        await core.continueTask(taskId, {
+          text,
+          ...(message.images?.length ? { images: message.images } : {}),
+          ...(message.files?.length ? { files: message.files } : {}),
+        });
         const task = core.state.tasks[taskId];
         const notice = `已按 /continue 并入 ${taskId}「${task?.title ?? ''}」，会在原执行会话里继续处理，完成后把结果发你。`;
         core.appendFeed('whale', notice, taskId, 'accepted');
@@ -714,7 +722,9 @@ export function createQQMessageHandler(core, assistant, options = {}) {
       const handled = respondAnswer(String(message.id ?? ''), String(message.text ?? '').trim());
       return { message: handled ? '已提交回答。' : '这个问题已失效或不存在。' };
     }
-    return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
+    return assistant.handleMessage({
+      text: message.text, source: 'qq', images: message.images ?? [], files: message.files ?? [],
+    });
   };
 }
 

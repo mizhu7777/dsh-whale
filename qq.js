@@ -9,6 +9,8 @@ import { randomBytes } from 'node:crypto';
 
 const MAX_QQ_IMAGES = 4;
 const MAX_QQ_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_QQ_FILES = 4;
+const MAX_QQ_FILE_BYTES = 20 * 1024 * 1024;
 
 /** Recognise a raster image by its magic bytes — QQ's declared content type is not trusted. */
 function imageKind(buffer) {
@@ -34,6 +36,44 @@ function imageKind(buffer) {
 function isQQImageAttachment(attachment) {
   const type = String(attachment?.content_type ?? '');
   return typeof attachment?.url === 'string' && (type === 'image' || type.startsWith('image/'));
+}
+
+/** Voice messages arrive as audio containers; they are stored as files, not sent to the model. */
+function isQQVoiceAttachment(attachment) {
+  const type = String(attachment?.content_type ?? '');
+  return typeof attachment?.url === 'string' && (type === 'voice' || type.startsWith('audio/'));
+}
+
+/** Any other downloadable attachment (documents, archives, video). */
+function isQQFileAttachment(attachment) {
+  return typeof attachment?.url === 'string' && !isQQImageAttachment(attachment) && !isQQVoiceAttachment(attachment);
+}
+
+/** Safe leaf name for a stored attachment; never trusts a path from the wire. */
+function safeAttachmentName(name, fallback) {
+  const base = String(name ?? '').replace(/\\/g, '/').split('/').pop()?.trim() ?? '';
+  const cleaned = base.replace(/[<>:"|?*\x00-\x1f]/g, '_').slice(0, 80);
+  return cleaned || fallback;
+}
+
+/** One download attempt per try, retried once; QQ media URLs occasionally fail transiently. */
+async function downloadQQMedia(url, label) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const response = await fetch(url.startsWith('//') ? `https:${url}` : url, {
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);
+      const buffer = Buffer.from(await response.arrayBuffer());
+      if (buffer.length === 0) throw new Error(`${label}为空`);
+      return buffer;
+    } catch (error) {
+      lastError = error;
+      if (attempt === 0) await new Promise((resolve) => setTimeout(resolve, 800));
+    }
+  }
+  throw lastError;
 }
 
 /** Markdown is fine in DSH but noisy in QQ; flatten the common constructs. */
@@ -354,11 +394,12 @@ export class QQRemote {
     const target = msg.replyTarget;
     const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
     const imageAttachments = attachments.filter(isQQImageAttachment).slice(0, MAX_QQ_IMAGES);
-    if (!text && imageAttachments.length === 0) {
-      if (attachments.length) await this.send(target, 'Whale 目前只接收文字和图片，其他类型的附件没有处理。');
+    const fileAttachments = attachments.filter((item) => isQQFileAttachment(item) || isQQVoiceAttachment(item)).slice(0, MAX_QQ_FILES);
+    if (!text && imageAttachments.length === 0 && fileAttachments.length === 0) {
       return;
     }
     let images = [];
+    let files = [];
     if (imageAttachments.length) {
       images = await this.collectImages(imageAttachments);
       if (!images.length) {
@@ -366,10 +407,17 @@ export class QQRemote {
         return;
       }
     }
+    if (fileAttachments.length) {
+      files = await this.collectFiles(fileAttachments);
+      if (!files.length) {
+        await this.send(target, '文件/语音没接收到（下载失败、超过 20 MB 或格式不支持），请重发一次。');
+        return;
+      }
+    }
     if (text === '/help' || text === '帮助') {
       await this.send(target, [
         '直接发需求即可交给 Whale 安排任务，例如：「帮我整理本周工作并输出 Markdown 到工作区」。',
-        '也可以发截图/图片（可附一句文字），Whale 会一并派发。',
+        '也可以发截图/图片、文件或语音（可附一句文字），Whale 会一并派发；文件会存到本机上传目录并把路径交给任务。',
         '/tasks 查看最近事项（编号、状态、目录）',
         '/continue T-3 补充要求 —— 不经过助手，直接把要求并入已有事项并复用原会话',
         '/tail T-3 查看任务最近进展',
@@ -458,9 +506,11 @@ export class QQRemote {
       await this.send(target, '用法：/continue T-3 要补充的要求。用 /tasks 查看事项编号。');
       return;
     }
-    const prompt = text || '（用户从 QQ 发来图片，没有文字说明。请先看清图片内容，再决定怎么处理。）';
+    const prompt = text || (images.length
+      ? '（用户从 QQ 发来图片，没有文字说明。请先看清图片内容，再决定怎么处理。）'
+      : '（用户从 QQ 发来文件/语音，没有文字说明。文件已保存在本机上传目录，路径见附件说明，请先读取再决定怎么处理。）');
     try {
-      const result = await this.onMessage({ action: 'message', text: prompt, msgId: msg.messageId, images });
+      const result = await this.onMessage({ action: 'message', text: prompt, msgId: msg.messageId, images, files });
       // WhaleAssistant returns { action, message, taskId? } for both replies
       // and dispatch acknowledgements; older callers/tests use `reply`.
       const reply = result?.reply ?? result?.message;
@@ -477,12 +527,7 @@ export class QQRemote {
       const url = String(attachment?.url ?? '');
       if (!url) continue;
       try {
-        const response = await fetch(url.startsWith('//') ? `https:${url}` : url, {
-          signal: AbortSignal.timeout(60_000),
-        });
-        if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);
-        const buffer = Buffer.from(await response.arrayBuffer());
-        if (buffer.length === 0) throw new Error('图片为空');
+        const buffer = await downloadQQMedia(url, '图片');
         if (buffer.length > MAX_QQ_IMAGE_BYTES) throw new Error('图片超过 10 MB');
         const kind = imageKind(buffer);
         if (!kind) throw new Error('不是可识别的图片格式（只支持 PNG/JPEG/GIF/WebP）');
@@ -504,6 +549,38 @@ export class QQRemote {
       }
     }
     return images;
+  }
+
+  /** Download QQ documents/voice into <stateDir>/uploads/files; tasks receive their paths. */
+  async collectFiles(attachments) {
+    const files = [];
+    for (const attachment of attachments) {
+      const url = String(attachment?.url ?? '');
+      if (!url) continue;
+      try {
+        const buffer = await downloadQQMedia(url, '文件');
+        if (buffer.length > MAX_QQ_FILE_BYTES) throw new Error('文件超过 20 MB');
+        const declared = typeof attachment.filename === 'string' ? attachment.filename : '';
+        const fallbackExt = isQQVoiceAttachment(attachment) ? 'audio' : 'bin';
+        const name = safeAttachmentName(declared, `QQ文件.${fallbackExt}`);
+        const id = `qq-${Date.now()}-${randomBytes(4).toString('hex')}-${name}`;
+        const dir = path.join(this.stateDir, 'uploads', 'files');
+        await fs.mkdir(dir, { recursive: true });
+        const file = path.join(dir, id);
+        await fs.writeFile(file, buffer, { mode: 0o600 });
+        files.push({
+          id,
+          path: file,
+          bytes: buffer.length,
+          name: name.slice(0, 120),
+          kind: isQQVoiceAttachment(attachment) ? 'voice' : 'file',
+          mediaType: String(attachment.content_type ?? 'application/octet-stream').slice(0, 100),
+        });
+      } catch (error) {
+        this.logger.warn?.('[whale] QQ file download failed:', error?.message ?? error);
+      }
+    }
+    return files;
   }
 
   statusLabel(status) {

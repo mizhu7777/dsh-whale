@@ -336,3 +336,61 @@ test('QQ routes allow/deny and answer commands to the interaction bridge', async
   assert.deepEqual(calls[2], { action: 'answer', id: 'AB12', text: '2' });
   assert.match(sent.at(-1).text, /ok:answer/);
 });
+test('a transient image download failure is retried once', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  let attempts = 0;
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => {
+    attempts += 1;
+    if (attempts === 1) throw new Error('network glitch');
+    return new Response(png, { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await remote.handleInbound({}, {
+    messageId: 'm-retry', senderId: 'OWNER', content: '看图',
+    replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    attachments: [{ content_type: 'image', url: 'https://example.test/a.png', filename: 'a.png' }],
+  });
+  assert.equal(attempts, 2);
+  assert.equal(calls[0].images.length, 1);
+});
+
+test('QQ file and voice attachments are stored and handed over as paths', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(Buffer.from('hello file'), { status: 200 });
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await remote.handleInbound({}, {
+    messageId: 'm-file', senderId: 'OWNER', content: '',
+    replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    attachments: [
+      { content_type: 'application/pdf', url: 'https://example.test/a.pdf', filename: 'report.pdf' },
+      { content_type: 'voice', url: 'https://example.test/b.silk', filename: 'voice.silk' },
+    ],
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].files.length, 2);
+  assert.equal(calls[0].files[0].kind, 'file');
+  assert.equal(calls[0].files[0].name, 'report.pdf');
+  assert.match(calls[0].files[0].path, /uploads[\\/]files/);
+  assert.equal(calls[0].files[1].kind, 'voice');
+  assert.match(calls[0].text, /文件\/语音/);
+  assert.deepEqual(await fs.readFile(calls[0].files[0].path), Buffer.from('hello file'));
+});

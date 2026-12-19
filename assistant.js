@@ -36,6 +36,13 @@ function imageMarker(images) {
   return `\n\n[附带图片 ${images.length} 张：${names}]`;
 }
 
+/** Feed marker for a request that carried files or voice attachments. */
+function fileMarker(files) {
+  if (!files.length) return '';
+  const names = files.map((item) => item.name || '文件').join('、');
+  return `\n\n[附带文件 ${files.length} 个：${names}]`;
+}
+
 const CHECK_KINDS = new Set(['file_exists', 'contains', 'not_contains', 'heading']);
 
 /** Normalize the optional machine-check list an assistant may attach to a dispatch. */
@@ -140,15 +147,17 @@ export class WhaleAssistant {
    * Handle one incoming command. UI and QQ both reach this same path, so a
    * QQ task is owned, tracked and displayed in Whale exactly like a web task.
    */
-  async handleMessage({ text, workdir, source = 'web', signal, images = [] }) {
+  async handleMessage({ text, workdir, source = 'web', signal, images = [], files = [] }) {
     let original = typeof text === 'string' ? text.trim() : '';
     if (!original) {
-      if (!images.length) {
+      if (!images.length && !files.length) {
         const error = new Error('请先写下要完成的任务。');
         error.status = 400;
         throw error;
       }
-      original = '（用户发来图片，没有附带文字说明。请先看懂图片内容，再决定怎么处理。）';
+      original = images.length
+        ? '（用户发来图片，没有附带文字说明。请先看懂图片内容，再决定怎么处理。）'
+        : '（用户发来文件，没有附带文字说明。请先阅读文件路径里的内容，再决定怎么处理。）';
     }
     if (original.length > 16000) {
       const error = new Error('任务说明太长，请控制在 16000 个字符以内。');
@@ -189,6 +198,7 @@ export class WhaleAssistant {
       `默认工作区：${this.core.state.defaultWorkspace}`,
       workdir ? `用户本次填写的执行目录：${workdir}` : '',
       images.length ? `本次消息附带 ${images.length} 张用户粘贴的图片（${images.map((item) => item.name || '图片').join('、')}），需要看清图片内容再判断意图；任务执行时这些图片也会一并交给执行会话。` : '',
+      files.length ? `本次消息附带 ${files.length} 个用户发来的文件（${files.map((item) => `${item.name || '文件'}：${item.path}`).join('；')}），需要时可直接按路径读取。` : '',
       workspaces.length ? `已有 DSH 工作区（项目，供匹配用户说到的项目/目录；dir 是绝对路径）：${JSON.stringify(workspaces)}` : '',
       context.length ? `已有事项（判断是否续做同一事项时参考）：${JSON.stringify(context)}` : '',
       '用户消息：',
@@ -208,7 +218,7 @@ export class WhaleAssistant {
     }
 
     if (decision.action === 'reply') {
-      this.core.appendFeed('user', original + imageMarker(images), undefined, 'request');
+      this.core.appendFeed('user', original + imageMarker(images) + fileMarker(files), undefined, 'request');
       this.core.appendFeed('whale', decision.message, undefined, 'result');
       await this.core.save();
       return { action: 'reply', message: decision.message };
@@ -218,7 +228,7 @@ export class WhaleAssistant {
       const task = this.core.state.tasks[decision.taskId];
       if (!task) {
         const message = `没有找到要续做的事项 ${decision.taskId}，本次未新建任务。`;
-        this.core.appendFeed('user', original + imageMarker(images), undefined, 'request');
+        this.core.appendFeed('user', original + imageMarker(images) + fileMarker(files), undefined, 'request');
         this.core.appendFeed('whale', message, undefined, 'notice');
         await this.core.save();
         return { action: 'reply', message };
@@ -234,11 +244,12 @@ export class WhaleAssistant {
         await this.core.continueTask(task.id, {
           text: original,
           ...(images.length ? { images } : {}),
+          ...(files.length ? { files } : {}),
           ...(decision.brief ? { prepared: { brief: decision.brief } } : {}),
         });
       } catch (error) {
         const message = `未能并入已有事项 ${task.id}「${task.title}」：${error?.message ?? error}。本次没有新建任务。`;
-        this.core.appendFeed('user', original + imageMarker(images), task.id, 'followup');
+        this.core.appendFeed('user', original + imageMarker(images) + fileMarker(files), task.id, 'followup');
         this.core.appendFeed('whale', message, task.id, 'notice');
         await this.core.save();
         return { action: 'reply', message, taskId: task.id };
@@ -254,6 +265,7 @@ export class WhaleAssistant {
       text: original,
       workdir: chosenDir,
       ...(images.length ? { images } : {}),
+      ...(files.length ? { files } : {}),
       prepared: {
         ...(decision.title ? { title: decision.title } : {}),
         ...(decision.brief ? { brief: decision.brief } : {}),

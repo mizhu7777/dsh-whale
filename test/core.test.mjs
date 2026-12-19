@@ -449,3 +449,15 @@ test('machine completion checks pass the task and block a done state when they f
   assert.match(second.error, /完成检查未通过/);
   assert.equal(second.checkResults[0].passed, false);
 });
+
+test('files received from QQ are stored on the task and named in the request feed', async (t) => {
+  const { core, adapter } = await makeCore();
+  t.after(() => core.dispose());
+  const files = [{ id: 'f1', path: 'C:/tmp/report.pdf', name: 'report.pdf', kind: 'file', bytes: 10 }];
+  await core.submit({ text: '看这份文件', files });
+  await waitFor(() => adapter.calls.length === 1, 'dispatch');
+  const task = core.snapshot().tasks[0];
+  assert.equal(task.files.length, 1);
+  assert.equal(task.files[0].name, 'report.pdf');
+  assert.ok(core.snapshot().feed.some((item) => item.kind === 'request' && /附带文件 1 个：report\.pdf/.test(item.text)));
+});
