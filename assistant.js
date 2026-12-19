@@ -70,18 +70,34 @@ export class WhaleAssistant {
     this.logger = logger;
   }
 
-  async complete(prompt, route, images = []) {
-    const content = [{ type: 'text', text: prompt }];
+  /**
+   * Admit pasted images as durable attachment references. The LLM layer takes
+   * `{ type: 'image', attachment }` blocks only; encoded base64 parts are the
+   * Host prompt form and must pass through the attachments service first.
+   */
+  async imageBlocks(images) {
+    const attachments = this.ctx.get?.('attachments');
+    if (!attachments?.admitPromptContent) {
+      this.logger.warn?.('[whale] assistant images were dropped: the attachments service is unavailable');
+      return [];
+    }
+    const encoded = [];
     for (const image of images) {
       const bytes = await fs.promises.readFile(image.path).catch(() => null);
       if (!bytes) continue;
-      content.push({
+      encoded.push({
         type: 'image',
         mediaType: image.mediaType,
         data: bytes.toString('base64'),
         ...(image.name ? { name: image.name } : {}),
       });
     }
+    if (!encoded.length) return [];
+    return attachments.admitPromptContent(encoded);
+  }
+
+  async complete(prompt, route, images = []) {
+    const content = [{ type: 'text', text: prompt }, ...(await this.imageBlocks(images))];
     const chunks = [];
     let text = '';
     let terminal;
@@ -223,10 +239,20 @@ export class WhaleAssistant {
     let decision;
     let warning;
     try {
-      const raw = await this.complete(input, route, images);
+      let raw;
+      try {
+        raw = await this.complete(input, route, images);
+      } catch (error) {
+        // An image the route cannot take must not cost the whole briefing:
+        // retry text-only and let the execution session receive the images.
+        if (!images.length) throw error;
+        this.logger.warn?.('[whale] assistant image call failed, retrying without images:', error?.message ?? error);
+        raw = await this.complete(input, route, []);
+      }
       decision = this.parse(raw);
     } catch (error) {
-      warning = `助手分类失败，已按原话直接派发（${error?.message ?? error}）。`;
+      // The user only gets an actionable notice; the detail stays in the log.
+      warning = '助手分类失败，已按原话直接派发。';
       if (images.length) warning += ' 图片仍会交给执行会话。';
       this.logger.warn?.('[whale] assistant classification failed:', error?.message ?? error);
       decision = { action: 'dispatch', title: '', brief: '', acceptance: [] };

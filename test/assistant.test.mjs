@@ -6,14 +6,33 @@ import test from 'node:test';
 import { WhaleAssistant } from '../assistant.js';
 
 // A fake Host context whose llm.stream yields pre-programmed text.
-function fakeContext(reply, requests) {
+function fakeContext(reply, requests, attachments = null) {
   return {
+    get(name) {
+      return name === 'attachments' ? attachments : undefined;
+    },
     llm: {
       async *stream(request) {
         if (requests) requests.push(request);
         yield { type: 'text-delta', index: 0, text: reply };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
+    },
+  };
+}
+
+// Stand-in for the Host attachments service: encoded parts become durable refs.
+function fakeAttachments() {
+  return {
+    async admitPromptContent(parts) {
+      return parts.map((part) => (part.type !== 'image' ? part : {
+        type: 'image',
+        attachment: {
+          attachmentId: 'A-1', mediaType: part.mediaType,
+          bytes: Buffer.from(part.data, 'base64').length, width: 1, height: 1,
+          ...(part.name ? { name: part.name } : {}),
+        },
+      }));
     },
   };
 }
@@ -155,7 +174,7 @@ test('pasted images reach the assistant model and the dispatched task', async ()
     const assistant = new WhaleAssistant({
       ctx: fakeContext(JSON.stringify({
         action: 'dispatch', title: '看截图', brief: '按截图修复问题', acceptance: ['界面恢复正常'],
-      }), requests),
+      }), requests, fakeAttachments()),
       core, getCatalog: async () => catalog, logger: { warn() {} },
     });
 
@@ -166,9 +185,10 @@ test('pasted images reach the assistant model and the dispatched task', async ()
     assert.equal(content[0].type, 'text');
     assert.match(content[0].text, /附带 1 张用户粘贴的图片/);
     assert.equal(content[1].type, 'image');
-    assert.equal(content[1].mediaType, 'image/png');
-    assert.equal(content[1].data, bytes.toString('base64'));
-    assert.equal(content[1].name, 'shot.png');
+    assert.equal(content[1].attachment.mediaType, 'image/png');
+    assert.equal(content[1].attachment.bytes, bytes.length);
+    assert.equal(content[1].attachment.name, 'shot.png');
+    assert.equal(content[1].data, undefined);
     assert.equal(captured.images.length, 1);
     assert.equal(captured.images[0].path, imagePath);
     assert.equal(result.action, 'dispatch');
@@ -227,7 +247,10 @@ test('an image-only message is accepted and dispatched with the image', async ()
       return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
     };
     const assistant = new WhaleAssistant({
-      ctx: fakeContext(JSON.stringify({ action: 'dispatch', title: '看图', brief: '看截图处理', acceptance: [] }), requests),
+      ctx: fakeContext(
+        JSON.stringify({ action: 'dispatch', title: '看图', brief: '看截图处理', acceptance: [] }),
+        requests, fakeAttachments(),
+      ),
       core, getCatalog: async () => catalog, logger: { warn() {} },
     });
 
@@ -329,4 +352,68 @@ test('a dispatch can request independent verification', async () => {
   const result = await assistant.handleMessage({ text: '写一份架构文档' });
   assert.equal(result.action, 'dispatch');
   assert.equal(captured.prepared.verify, true);
+});
+
+test('an image the attachments service refuses falls back to a text-only classification', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-assistant-refused-'));
+  try {
+    const imagePath = path.join(dir, 'shot.png');
+    await fs.writeFile(imagePath, Buffer.from('not-a-raster'));
+    const requests = [];
+    let captured;
+    const core = fakeCore();
+    core.state.tasks['T-1'] = { id: 'T-1', title: '看图', status: 'queued' };
+    core.submit = async (input) => {
+      captured = input;
+      return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+    };
+    const assistant = new WhaleAssistant({
+      ctx: fakeContext(
+        JSON.stringify({ action: 'dispatch', title: '看图', brief: '按图处理', acceptance: [] }),
+        requests,
+        { async admitPromptContent() { throw new Error('image bytes are not a supported raster'); } },
+      ),
+      core, getCatalog: async () => catalog, logger: { warn() {} },
+    });
+    const result = await assistant.handleMessage({
+      text: '看看这张图',
+      images: [{ id: 'a.png', path: imagePath, mediaType: 'image/png', name: 'shot.png', bytes: 11 }],
+    });
+    // The refused image never reaches the model: only the text-only retry does.
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0].messages[0].content.length, 1);
+    assert.equal(result.action, 'dispatch');
+    assert.equal(captured.prepared.title, '看图');
+    assert.equal(captured.images.length, 1);
+    assert.equal(captured.prepared.warning, undefined);
+    assert.doesNotMatch(result.message, /not a supported raster/);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('a failed classification reports an actionable notice without leaking the internal error', async () => {
+  let captured;
+  const core = fakeCore();
+  core.state.tasks['T-2'] = { id: 'T-2', title: '原始需求', status: 'queued' };
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-2', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const ctx = {
+    get() { return undefined; },
+    llm: {
+      async *stream() {
+        yield { type: 'finish', reason: { kind: 'error', failure: { message: 'ECONNRESET upstream', code: 'ECONNRESET' } } };
+      },
+    },
+  };
+  const assistant = new WhaleAssistant({
+    ctx, core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '原始需求' });
+  assert.equal(result.action, 'dispatch');
+  assert.match(result.message, /助手分类失败/);
+  assert.doesNotMatch(result.message, /ECONNRESET/);
+  assert.doesNotMatch(captured.prepared.warning, /ECONNRESET/);
 });
