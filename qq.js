@@ -424,6 +424,7 @@ export class QQRemote {
         '/cancel T-3 取消任务；/retry T-3 重新排队',
         '任务请求权限时：/allow 编号 或 /deny 编号；问你问题时：/answer 编号 选项号',
         '/pause 暂停队列；/resume 继续队列',
+        '/spaces 查看事项分组；/space new 名称 | 目标 新建事项；/space goal S-1 | 新目标 修改目标',
         '/status 查看未结束事项',
         '/help 查看本说明',
       ].join('\n'));
@@ -432,6 +433,33 @@ export class QQRemote {
     if (text === '/pause' || text === '/暂停') {
       const result = await this.onMessage({ action: 'pause' });
       await this.send(target, result?.message ?? '队列已暂停。');
+      return;
+    }
+    if (text === '/spaces' || text === '事项分组') {
+      const spaces = (await this.onMessage({ action: 'spaces' })) ?? [];
+      await this.send(target, spaces.length
+        ? spaces.map((space) => `${space.id}「${space.name}」${space.goal ? ` 目标：${String(space.goal).slice(0, 80)}` : ''}（进行中 ${space.openTaskCount}）`).join('\n')
+        : '还没有事项分组。用 /space new 名称 | 目标 创建一个。');
+      return;
+    }
+    const newSpace = /^\/space\s+new\s+([^|]+?)(?:\s*\|\s*([\s\S]+))?$/i.exec(text);
+    if (newSpace) {
+      const result = await this.onMessage({
+        action: 'space-new', name: newSpace[1].trim(), goal: (newSpace[2] ?? '').trim(),
+      });
+      await this.send(target, result?.message ?? '已创建事项。');
+      return;
+    }
+    const spaceGoal = /^\/space\s+goal\s+(S-\d+)\s*\|\s*([\s\S]+)$/i.exec(text);
+    if (spaceGoal) {
+      const result = await this.onMessage({
+        action: 'space-goal', spaceId: spaceGoal[1].toUpperCase(), text: spaceGoal[2].trim(),
+      });
+      await this.send(target, result?.message ?? '已更新目标。');
+      return;
+    }
+    if (/^\/space\b/i.test(text)) {
+      await this.send(target, '用法：/space new 名称 | 目标；/space goal S-1 | 新目标；/spaces 查看列表。');
       return;
     }
     if (text === '/resume' || text === '/继续队列' || text === '/继续') {

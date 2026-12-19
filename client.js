@@ -241,6 +241,7 @@ window.__ModuleLoader__.load({
       return h('article', { className: `wh-card${running ? ' is-live' : ''}`, 'aria-label': `事项：${task.title}` },
         h('div', { className: 'wh-card-head' },
           h('span', { className: `wh-pill wh-pill-${tone}` }, h('span', { className: 'wh-dot' }), task.cancelRequested && running ? '正在取消…' : label),
+          task.space ? h('span', { className: 'wh-count', title: task.space.goal ?? '' }, `事项 ${task.space.name}`) : null,
           task.attempts > 0 ? h('span', { className: 'wh-count' }, `第 ${task.attempts + 1} 次尝试`) : null,
           h('span', { className: 'wh-time' }, timeLabel(task.updatedAt))),
         h('h3', { className: 'wh-card-title' }, task.title),

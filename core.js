@@ -120,6 +120,8 @@ function defaultState(defaultWorkspace, maxParallel) {
     defaultWorkspace,
     nextTaskId: 1,
     nextFeedId: 1,
+    nextSpaceId: 1,
+    spaces: {},
     tasks: {},
     feed: [],
     settings: defaultSettings(),
@@ -184,6 +186,9 @@ export class WhaleCore {
       this.state.defaultWorkspace = this.defaultWorkspace;
       this.state.nextTaskId = Number.isFinite(loaded.nextTaskId) ? loaded.nextTaskId : 1;
       this.state.nextFeedId = Number.isFinite(loaded.nextFeedId) ? loaded.nextFeedId : 1;
+      this.state.nextSpaceId = Number.isFinite(loaded.nextSpaceId) ? loaded.nextSpaceId : 1;
+      this.state.spaces = loaded.spaces && typeof loaded.spaces === 'object' && !Array.isArray(loaded.spaces)
+        ? loaded.spaces : {};
       // Persist the normalized fields (new default workspace/config shape)
       // so the file on disk matches what this running instance uses.
       this.writeAtomic(JSON.stringify(this.state, null, 2));
@@ -287,6 +292,13 @@ export class WhaleCore {
     const tasks = Object.values(this.state.tasks)
       .sort((a, b) => b.createdAt - a.createdAt || b.id.localeCompare(a.id))
       .map((task) => structuredClone(task));
+    const spaces = Object.values(this.state.spaces)
+      .sort((a, b) => b.updatedAt - a.updatedAt || a.id.localeCompare(b.id))
+      .map((space) => ({
+        ...structuredClone(space),
+        openTaskCount: Object.values(this.state.tasks).filter((task) =>
+          task.spaceId === space.id && ['queued', 'starting', 'running'].includes(task.status)).length,
+      }));
     return {
       version: 1,
       paused: this.state.paused,
@@ -294,6 +306,7 @@ export class WhaleCore {
       defaultWorkspace: this.state.defaultWorkspace,
       settings: structuredClone(this.state.settings),
       tasks,
+      spaces,
       feed: structuredClone(this.state.feed),
     };
   }
@@ -331,6 +344,7 @@ export class WhaleCore {
     const dirText = typeof workdir === 'string' ? workdir.trim() : '';
     if (dirText.length > 1000) throw invalid('工作目录路径太长。');
     const workdirAbs = dirText ? path.resolve(this.defaultWorkspace, dirText) : this.defaultWorkspace;
+    const space = prepared?.space ? await this.ensureSpace(prepared.space, prepared.spaceGoal ?? '') : undefined;
     const live = Object.values(this.state.tasks).filter((task) => ['queued', 'starting', 'running'].includes(task.status));
     if (live.length >= MAX_TASKS) throw invalid('队列中未完成的事项过多，请先处理已有事项。');
 
@@ -364,6 +378,7 @@ export class WhaleCore {
       model: this.state.settings.taskModel ? structuredClone(this.state.settings.taskModel) : null,
     };
     if (prepared?.brief) task.brief = String(prepared.brief).slice(0, 12000);
+    if (space) task.spaceId = space.id;
     if (Array.isArray(prepared?.acceptance)) {
       task.acceptance = prepared.acceptance.filter((x) => typeof x === 'string').slice(0, 6).map((x) => x.slice(0, 500));
     }
@@ -381,6 +396,12 @@ export class WhaleCore {
     if (Array.isArray(images) && images.length) task.images = structuredClone(images);
     if (Array.isArray(files) && files.length) task.files = structuredClone(files);
     this.state.tasks[id] = task;
+    if (space) {
+      task.space = {
+        id: space.id, name: space.name, goal: space.goal,
+        context: await this.readSpaceContext(space.id, 2000),
+      };
+    }
     const queued = Object.values(this.state.tasks).filter((item) => item.status === 'queued');
     const waiting = this.state.paused || this.activeCount() >= this.state.maxParallel;
     const queuePosition = waiting ? queued.length : undefined;
@@ -406,6 +427,83 @@ export class WhaleCore {
       throw error;
     }
     return this.snapshot();
+  }
+
+  spaceDir(id) {
+    return path.join(this.stateDir, 'spaces', String(id));
+  }
+
+  spaceContextFile(id) {
+    return path.join(this.spaceDir(id), 'context.md');
+  }
+
+  /** Read one space brief; missing files read as an empty brief. */
+  async readSpaceContext(id, maxChars = 4000) {
+    const text = await fsp.readFile(this.spaceContextFile(id), 'utf8').catch(() => '');
+    return text.slice(0, maxChars);
+  }
+
+  async writeSpaceContext(id, text) {
+    await fsp.mkdir(this.spaceDir(id), { recursive: true });
+    const file = this.spaceContextFile(id);
+    const temp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    await fsp.writeFile(temp, text, 'utf8');
+    await fsp.rename(temp, file);
+  }
+
+  /** Find a space by name (case-insensitive), creating it with a fresh brief when absent. */
+  async ensureSpace(name, goal = '') {
+    const cleanName = String(name ?? '').trim().slice(0, 60);
+    if (!cleanName) throw invalid('事项名称不能为空。');
+    const existing = Object.values(this.state.spaces)
+      .find((space) => space.name.toLowerCase() === cleanName.toLowerCase());
+    if (existing) return existing;
+    const at = this.now();
+    const id = `S-${this.state.nextSpaceId++}`;
+    const space = {
+      id, name: cleanName,
+      goal: String(goal ?? '').trim().slice(0, 1000),
+      createdAt: at, updatedAt: at,
+    };
+    this.state.spaces[id] = space;
+    await this.writeSpaceContext(id, `# ${cleanName}\n\n${space.goal ? `目标：${space.goal}\n\n` : ''}`);
+    return space;
+  }
+
+  async createSpace(name, goal = '') {
+    const space = await this.ensureSpace(name, goal);
+    this.appendFeed('whale', `已创建事项 ${space.id}「${space.name}」。`, undefined, 'notice');
+    await this.save();
+    return this.snapshot();
+  }
+
+  async setSpaceGoal(id, goal) {
+    const space = this.state.spaces[String(id ?? '').trim()];
+    if (!space) throw invalid('找不到这个事项。');
+    space.goal = String(goal ?? '').trim().slice(0, 1000);
+    space.updatedAt = this.now();
+    const brief = await this.readSpaceContext(space.id);
+    const header = `# ${space.name}\n\n${space.goal ? `目标：${space.goal}\n\n` : ''}`;
+    const body = brief.replace(/^# .*\n(?:目标：.*\n)?\n?/, '');
+    await this.writeSpaceContext(space.id, `${header}${body}`);
+    await this.save();
+    return this.snapshot();
+  }
+
+  /** Append one completion note to the space brief so later tasks inherit its history. */
+  async appendSpaceNote(id, text) {
+    const space = this.state.spaces[id];
+    if (!space) return;
+    const brief = await this.readSpaceContext(space.id);
+    const note = String(text ?? '').trim();
+    if (!note) return;
+    const next = `${brief.replace(/\s+$/u, '')}\n${note.startsWith('- ') ? '' : '- '}${note}\n`;
+    if (next.length > 12000) {
+      await this.writeSpaceContext(space.id, `# ${space.name}\n\n${next.slice(-11000)}`);
+    } else {
+      await this.writeSpaceContext(space.id, next);
+    }
+    space.updatedAt = this.now();
   }
 
   activeCount() {
@@ -529,6 +627,12 @@ export class WhaleCore {
           ? `\n\n交付物：\n${task.deliverables.map((item) => `- ${item.path}`).join('\n')}`
           : '';
         this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}${delivered}`, task.id, 'result');
+        if (task.spaceId) {
+          const when = new Date(at).toISOString().slice(0, 10);
+          await this.appendSpaceNote(task.spaceId, `- ${when} ${task.id}「${task.title}」完成：${summary.replace(/\s+/g, ' ').slice(0, 300)}`).catch((error) => {
+            this.logger.warn?.('[whale] could not append space note:', error?.message ?? error);
+          });
+        }
       } else if (task.cancelRequested || result.outcome === 'aborted') {
         this.markCancelled(task, at);
       } else {

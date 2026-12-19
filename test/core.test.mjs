@@ -461,3 +461,33 @@ test('files received from QQ are stored on the task and named in the request fee
   assert.equal(task.files[0].name, 'report.pdf');
   assert.ok(core.snapshot().feed.some((item) => item.kind === 'request' && /附带文件 1 个：report\.pdf/.test(item.text)));
 });
+
+test('spaces group tasks and keep a context brief that later tasks inherit', async (t) => {
+  const { core, root, adapter } = await makeCore(new FakeAdapter(), { maxParallel: 1 });
+  t.after(() => core.dispose());
+  await core.submit({
+    text: '写季度报告', prepared: { space: '项目 Alpha', spaceGoal: '完成季度汇报' },
+  });
+  await waitFor(() => adapter.calls.length === 1, 'first task');
+  adapter.complete('T-1', '报告写好了，共 3 页');
+  await waitFor(() => core.snapshot().tasks[0].status === 'done', 'done');
+
+  const space = core.snapshot().spaces.find((item) => item.name === '项目 Alpha');
+  assert.ok(space, 'space created');
+  assert.equal(space.goal, '完成季度汇报');
+  assert.equal(core.snapshot().tasks[0].spaceId, space.id);
+  assert.equal(core.snapshot().tasks[0].space.name, '项目 Alpha');
+
+  const briefPath = path.join(root, 'state', 'spaces', space.id, 'context.md');
+  await waitFor(async () => {
+    const text = await fs.readFile(briefPath, 'utf8').catch(() => '');
+    return /T-1「写季度报告」完成/.test(text);
+  }, 'space brief note');
+  const brief = await fs.readFile(briefPath, 'utf8');
+  assert.match(brief, /# 项目 Alpha/);
+  assert.match(brief, /目标：完成季度汇报/);
+
+  await core.submit({ text: '再补一页附录', prepared: { space: '项目 Alpha' } });
+  await waitFor(() => adapter.calls.length === 2, 'second task');
+  await waitFor(() => core.snapshot().tasks[0].space?.context?.includes('T-1'), 'space context inherited');
+});

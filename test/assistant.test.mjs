@@ -270,3 +270,30 @@ test('dispatch machine checks are parsed and forwarded to the task', async () =>
   assert.deepEqual(captured.prepared.checks[0], { kind: 'file_exists', file: 'report.md' });
   assert.deepEqual(captured.prepared.checks[1].all, ['小结']);
 });
+
+test('a dispatch may join a named space, which the assistant sees in its context', async () => {
+  let captured;
+  const requests = [];
+  const core = fakeCore();
+  core.state.tasks['T-1'] = { id: 'T-1', title: '写报告', status: 'queued' };
+  core.snapshot = () => ({
+    tasks: [], settings: { assistantModel: null, taskModel: null },
+    spaces: [{ id: 'S-1', name: '项目 Alpha', goal: '季度汇报', openTaskCount: 1 }],
+  });
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const assistant = new WhaleAssistant({
+    ctx: fakeContext(JSON.stringify({
+      action: 'dispatch', title: '写附录', brief: '给 Alpha 报告加附录',
+      acceptance: [], space: '项目 Alpha',
+    }), requests),
+    core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '给 Alpha 报告加一页附录' });
+  assert.equal(result.action, 'dispatch');
+  assert.equal(captured.prepared.space, '项目 Alpha');
+  assert.match(requests[0].messages[0].content[0].text, /已有事项分组/);
+  assert.match(requests[0].messages[0].content[0].text, /项目 Alpha/);
+});

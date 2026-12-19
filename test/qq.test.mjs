@@ -336,6 +336,28 @@ test('QQ routes allow/deny and answer commands to the interaction bridge', async
   assert.deepEqual(calls[2], { action: 'answer', id: 'AB12', text: '2' });
   assert.match(sent.at(-1).text, /ok:answer/);
 });
+
+test('QQ space commands list, create, and update grouped items', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return { message: `ok:${msg.action}` };
+  });
+  const inputs = ['/spaces', '/space new 项目 Alpha | 季度汇报', '/space goal S-1 | 新目标'];
+  for (const [index, text] of inputs.entries()) {
+    await remote.handleInbound({}, {
+      messageId: `space-${index}`, senderId: 'OWNER', content: text,
+      replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    });
+  }
+  assert.deepEqual(calls.map((item) => item.action), ['spaces', 'space-new', 'space-goal']);
+  assert.equal(calls[1].name, '项目 Alpha');
+  assert.equal(calls[1].goal, '季度汇报');
+  assert.equal(calls[2].spaceId, 'S-1');
+  assert.equal(calls[2].text, '新目标');
+  assert.match(sent.at(-1).text, /ok:space-goal/);
+});
 test('a transient image download failure is retried once', async (t) => {
   const { connectors } = fakeConnectors();
   const { remote, calls } = await makeRemote(t, connectors);

@@ -50,6 +50,9 @@ function taskPrompt(task) {
     '',
     `工作目录：${task.workdir}`,
     task.brief ? `\n执行简报（由 Whale 助手整理）：\n${task.brief}` : '',
+    task.space
+      ? `\n所属事项：${task.space.name}${task.space.goal ? `（目标：${task.space.goal}）` : ''}\n事项简报（历史结论，供参考，不一定全部仍然有效）：\n${String(task.space.context ?? '').trim() || '（还没有历史记录）'}`
+      : '',
     task.acceptance?.length ? `\n完成要点（只供你自查，不要逐条复述到回复里）：\n${task.acceptance.map((item) => `- ${item}`).join('\n')}` : '',
     task.images?.length
       ? `\n用户附带的图片已随本条消息作为图片附件提供，原文件保存在：\n${task.images.map((item) => `- ${item.path}`).join('\n')}`
@@ -667,6 +670,27 @@ export function createQQMessageHandler(core, assistant, options = {}) {
       return core.snapshot().tasks.slice(0, 20).map((task) => ({
         id: task.id, status: task.status, title: task.title, workdir: task.workdir,
       }));
+    }
+    if (message.action === 'spaces') {
+      return core.snapshot().spaces.slice(0, 20).map((space) => ({
+        id: space.id, name: space.name, goal: space.goal, openTaskCount: space.openTaskCount,
+      }));
+    }
+    if (message.action === 'space-new') {
+      const name = String(message.name ?? '').trim();
+      if (!name) return { message: '事项名称不能为空。' };
+      await core.createSpace(name, String(message.goal ?? '').trim());
+      const space = core.snapshot().spaces.find((item) => item.name === name);
+      return { message: space ? `已创建事项 ${space.id}「${space.name}」。` : '已创建事项。' };
+    }
+    if (message.action === 'space-goal') {
+      const spaceId = String(message.spaceId ?? '').trim();
+      try {
+        await core.setSpaceGoal(spaceId, String(message.text ?? '').trim());
+        return { message: `已更新 ${spaceId} 的目标。` };
+      } catch (error) {
+        return { message: `${spaceId} 更新失败：${error?.message ?? error}` };
+      }
     }
     if (message.action === 'continue') {
       const taskId = String(message.taskId ?? '').trim();
