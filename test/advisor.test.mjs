@@ -248,6 +248,7 @@ test('a stored default-on advisor settings without a model is repaired on load',
     });
     await advisor.init();
     assert.deepEqual(advisor.getDefaults().model, { provider: 'p', model: 'm' });
+    assert.equal(advisor.getDefaults().finalReview, false);
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }

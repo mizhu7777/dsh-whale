@@ -146,7 +146,9 @@ export class Advisor {
   }
 
   getDefaults() {
-    return this.settings.defaults ?? { enabled: false, mode: 'on-demand', everySteps: 5, model: null, finalReview: false };
+    const defaults = this.settings.defaults;
+    if (!defaults) return { enabled: false, mode: 'on-demand', everySteps: 5, model: null, finalReview: false };
+    return { ...defaults, finalReview: defaults.finalReview === true };
   }
 
   async setDefaults(patch = {}) {
