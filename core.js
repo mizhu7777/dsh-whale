@@ -433,6 +433,55 @@ export class WhaleCore {
     return path.join(this.stateDir, 'spaces', String(id));
   }
 
+  memoryDir() {
+    return path.join(this.stateDir, 'memory');
+  }
+
+  memoryFile() {
+    return path.join(this.memoryDir(), 'MEMORY.md');
+  }
+
+  dailyMemoryFile(date = new Date()) {
+    const year = String(date.getFullYear());
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return path.join(this.memoryDir(), 'daily', year, month, `${day}.md`);
+  }
+
+  /** Confirmed long-term memory plus today's notes, bounded for prompt injection. */
+  async readMemoryBrief(maxChars = 2000) {
+    const longTerm = await fsp.readFile(this.memoryFile(), 'utf8').catch(() => '');
+    const daily = await fsp.readFile(this.dailyMemoryFile(), 'utf8').catch(() => '');
+    const parts = [];
+    if (longTerm.trim()) parts.push(`长期记忆：\n${longTerm.trim()}`);
+    if (daily.trim()) parts.push(`今日记录：\n${daily.trim()}`);
+    const text = parts.join('\n\n');
+    if (!text) return '';
+    return text.length > maxChars ? `…（较早内容已省略）…\n${text.slice(text.length - maxChars)}` : text;
+  }
+
+  /** Append one memory line; `durable` also promotes it into MEMORY.md. */
+  async appendMemory(text, { durable = false } = {}) {
+    const clean = String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, 500);
+    if (!clean) throw invalid('要记住的内容不能为空。');
+    const now = new Date(this.now());
+    const stamp = `${String(now.getHours()).padStart(2, '0')}:${String(now.getMinutes()).padStart(2, '0')}`;
+    const dailyFile = this.dailyMemoryFile(now);
+    await fsp.mkdir(path.dirname(dailyFile), { recursive: true });
+    const daily = await fsp.readFile(dailyFile, 'utf8').catch(() => '');
+    await fsp.writeFile(dailyFile, `${daily.replace(/\s+$/u, '')}${daily ? '\n' : ''}- ${stamp} ${clean}\n`, 'utf8');
+    if (durable) {
+      await fsp.mkdir(this.memoryDir(), { recursive: true });
+      const memory = await fsp.readFile(this.memoryFile(), 'utf8').catch(() => '');
+      const date = now.toISOString().slice(0, 10);
+      const next = `${memory.replace(/\s+$/u, '')}${memory ? '\n' : ''}- ${date} ${clean}\n`;
+      await fsp.writeFile(this.memoryFile(), next.length > 12000 ? next.slice(-11000) : next, 'utf8');
+    }
+    this.appendFeed('whale', durable ? `已记住（长期）：${clean}` : `已记录：${clean}`, undefined, 'notice');
+    await this.save();
+    return this.snapshot();
+  }
+
   spaceContextFile(id) {
     return path.join(this.spaceDir(id), 'context.md');
   }

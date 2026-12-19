@@ -297,3 +297,17 @@ test('a dispatch may join a named space, which the assistant sees in its context
   assert.match(requests[0].messages[0].content[0].text, /已有事项分组/);
   assert.match(requests[0].messages[0].content[0].text, /项目 Alpha/);
 });
+
+test('durable memory reaches the assistant input', async () => {
+  const requests = [];
+  const core = fakeCore();
+  core.readMemoryBrief = async () => '用户偏好中文简洁汇报';
+  const assistant = new WhaleAssistant({
+    ctx: fakeContext(JSON.stringify({ action: 'reply', message: '好的' }), requests),
+    core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  await assistant.handleMessage({ text: '你好' });
+  const prompt = requests[0].messages[0].content[0].text;
+  assert.match(prompt, /长期记忆/);
+  assert.match(prompt, /用户偏好中文简洁汇报/);
+});

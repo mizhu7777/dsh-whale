@@ -170,6 +170,9 @@ export class WhaleAssistant {
     const catalog = await this.getCatalog();
     const settings = this.core.snapshot().settings;
     const route = settings.assistantModel || catalog.default;
+    const memory = typeof this.core.readMemoryBrief === 'function'
+      ? await this.core.readMemoryBrief(1500).catch(() => '')
+      : '';
     const workspaces = [];
     if (typeof this.getWorkspaces === 'function') {
       try {
@@ -207,6 +210,7 @@ export class WhaleAssistant {
       workdir ? `用户本次填写的执行目录：${workdir}` : '',
       images.length ? `本次消息附带 ${images.length} 张用户粘贴的图片（${images.map((item) => item.name || '图片').join('、')}），需要看清图片内容再判断意图；任务执行时这些图片也会一并交给执行会话。` : '',
       files.length ? `本次消息附带 ${files.length} 个用户发来的文件（${files.map((item) => `${item.name || '文件'}：${item.path}`).join('；')}），需要时可直接按路径读取。` : '',
+      memory ? `长期记忆（用户已确认的偏好与结论，判断意图时优先遵守；与本条消息冲突时以本条消息为准）：\n${memory}` : '',
       workspaces.length ? `已有 DSH 工作区（项目，供匹配用户说到的项目/目录；dir 是绝对路径）：${JSON.stringify(workspaces)}` : '',
       spaces.length ? `已有事项分组（space）：${JSON.stringify(spaces)}` : '',
       context.length ? `已有事项（判断是否续做同一事项时参考）：${JSON.stringify(context)}` : '',

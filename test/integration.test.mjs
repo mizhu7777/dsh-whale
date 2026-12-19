@@ -350,3 +350,33 @@ test('QQ question bridge forwards a single-choice answer', async () => {
   await pending;
   assert.deepEqual(resolved, { answers: [{ id: 'q1', selected: ['方案 B'] }] });
 });
+
+test('durable memory is injected into a dispatched task prompt', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-memory-'));
+  const prompts = [];
+  const host = fakeHost({ prompts });
+  t.after(async () => {
+    host.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  apply(host.ctx, { stateDir: path.join(root, 'state'), defaultWorkspace: path.join(root, 'work') });
+  const memoryTool = host.record.tools.find((item) => item.name === 'whale_memory');
+  assert.ok(memoryTool, 'whale_memory registered');
+  await memoryTool.execute({ action: 'append', text: '用户喜欢中文简洁汇报', durable: true });
+
+  host.ctx.llm.stream = async function* stream() {
+    yield {
+      type: 'text-delta', index: 0,
+      text: JSON.stringify({ action: 'dispatch', title: '写报告', brief: '写一份报告', acceptance: [] }),
+    };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  };
+  const route = host.record.handlers[0];
+  const peer = { principal: { kind: 'owner' } };
+  const res = response();
+  await route.handler(request('POST', '/whale/api/submit', { text: '写一份报告' }), res, peer);
+  assert.equal(res.status, 200, res.body);
+  await waitFor(() => prompts.length === 1, 'execution prompt');
+  assert.match(prompts[0].content[0].text, /长期记忆/);
+  assert.match(prompts[0].content[0].text, /用户喜欢中文简洁汇报/);
+});

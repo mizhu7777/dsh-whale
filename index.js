@@ -41,7 +41,7 @@ function isInside(file, root) {
   return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
 }
 
-function taskPrompt(task) {
+function taskPrompt(task, memory = '') {
   return [
     '你在执行 Whale 派发的独立任务。这是属于这个任务自己的 DSH 会话。',
     '',
@@ -60,6 +60,7 @@ function taskPrompt(task) {
     task.files?.length
       ? `\n用户附带的文件已保存在本机，可直接读取（语音文件需要先转写）：\n${task.files.map((item) => `- ${item.path}（${item.kind === 'voice' ? '语音' : '文件'}，${item.bytes} 字节）`).join('\n')}`
       : '',
+    memory ? `\n长期记忆（用户已确认的偏好与结论，优先遵守；与本任务要求冲突时以任务要求为准）：\n${memory}` : '',
     '',
     '执行约定：',
     '- 直接完成目标，不要只给计划。需要工具时使用工具，把工作放在上述工作目录及其允许访问的范围内。',
@@ -73,7 +74,7 @@ function taskPrompt(task) {
   ].join('\n');
 }
 
-function followUpPrompt(task, followUp) {
+function followUpPrompt(task, followUp, memory = '') {
   return [
     '这是已有 Whale 任务的后续补充或修改要求；请继续使用当前同一个执行会话和已有上下文，不要把它当成全新任务。',
     '',
@@ -82,6 +83,7 @@ function followUpPrompt(task, followUp) {
     followUp.brief ? `\nWhale 助手整理的补充要求：\n${followUp.brief}` : '',
     followUp.images?.length ? '\n本次补充附带的图片已随这条消息提供。' : '',
     followUp.files?.length ? `\n本次补充附带的文件：\n${followUp.files.map((item) => `- ${item.path}`).join('\n')}` : '',
+    memory ? `\n长期记忆（供参考，与本次要求冲突时以本次要求为准）：\n${memory}` : '',
     '\n本次新增要求：',
     followUp.text.trim(),
     '',
@@ -173,7 +175,7 @@ function samePath(a, b) {
   return process.platform === 'win32' ? left.toLowerCase() === right.toLowerCase() : left === right;
 }
 
-function createDriver(ctx) {
+function createDriver(ctx, getMemory = async () => '') {
   const log = (...args) => ctx.logger?.warn?.(...args);
 
   /** Prompt content for one task or follow-up, including its pasted images. */
@@ -277,7 +279,7 @@ function createDriver(ctx) {
         await agent.whenIdle();
         return { outcome: 'aborted' };
       }
-      await sendPrompt({ sessionId, text: taskPrompt(task), images: task.images });
+      await sendPrompt({ sessionId, text: taskPrompt(task, await getMemory()), images: task.images });
 
       // Cancellation can land between session creation and prompt admission.
       // `cancel` on an idle Agent is a no-op, so inspect the flag again now
@@ -311,7 +313,7 @@ function createDriver(ctx) {
         await agent.whenIdle();
         return { outcome: 'aborted' };
       }
-      await sendPrompt({ sessionId, text: followUpPrompt(task, followUp), images: followUp.images });
+      await sendPrompt({ sessionId, text: followUpPrompt(task, followUp, await getMemory()), images: followUp.images });
       if (hooks.isCancelled()) {
         try { ctx.sessionController.cancel({ sessionId }); } catch {}
         await agent.whenIdle();
@@ -642,6 +644,43 @@ function registerHistoryTool(ctx) {
   }), 'whale: history tool');
 }
 
+/** Read or append Whale's durable memory from a task session. */
+function registerMemoryTool(ctx, core) {
+  const tools = ctx.get('tools');
+  if (typeof tools?.register !== 'function') return;
+  ctx.effect(() => tools.register({
+    name: 'whale_memory',
+    description: '读取或追加 Whale 的长期记忆（用户已确认的偏好、约定与结论）。只在用户明确要求“记住”或需要核对既有约定时使用；不要自动记录临时进度或猜测。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['read', 'append'], description: 'read 读取记忆；append 追加一条。' },
+        text: { type: 'string', description: 'append 必填：要记住的一条内容（≤500 字）。' },
+        durable: { type: 'boolean', description: 'append 时是否同时写入长期 MEMORY.md（默认只写今日记录）。' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' } }, required: ['text'] },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args) {
+      if (args.action === 'read') {
+        const brief = await core.readMemoryBrief(4000);
+        return { text: brief || '（还没有长期记忆）' };
+      }
+      if (args.action === 'append') {
+        const text = String(args.text ?? '').trim();
+        if (!text) throw new Error('append 需要 text。');
+        await core.appendMemory(text, { durable: args.durable === true });
+        return { text: `已记录：${text.slice(0, 200)}` };
+      }
+      throw new Error('action 只能是 read 或 append。');
+    },
+  }), 'whale: memory tool');
+}
+
 /** Read the last visible messages of one Whale task session (host-privileged, task-owned only). */
 async function readTaskTail(ctx, task, limit = 5) {
   const sessionQuery = ctx.get('sessionQuery');
@@ -690,6 +729,20 @@ export function createQQMessageHandler(core, assistant, options = {}) {
         return { message: `已更新 ${spaceId} 的目标。` };
       } catch (error) {
         return { message: `${spaceId} 更新失败：${error?.message ?? error}` };
+      }
+    }
+    if (message.action === 'memory') {
+      const brief = await core.readMemoryBrief(2000).catch(() => '');
+      return { message: brief || '还没有记录。用 /remember 内容 记住一条偏好或结论。' };
+    }
+    if (message.action === 'remember') {
+      const text = String(message.text ?? '').trim();
+      if (!text) return { message: '要记住的内容不能为空。' };
+      try {
+        await core.appendMemory(text, { durable: true });
+        return { message: `已记住（长期）：${text.slice(0, 200)}` };
+      } catch (error) {
+        return { message: `记住失败：${error?.message ?? error}` };
       }
     }
     if (message.action === 'continue') {
@@ -886,10 +939,12 @@ export function apply(ctx, config = {}) {
   const defaultWorkspace = config.defaultWorkspace
     ? path.resolve(config.defaultWorkspace)
     : DEFAULT_WORKSPACE;
-  const core = new WhaleCore({
+  let core;
+  const memoryReader = async () => (core ? core.readMemoryBrief(1500) : '');
+  core = new WhaleCore({
     stateDir,
     defaultWorkspace,
-    adapter: createDriver(ctx),
+    adapter: createDriver(ctx, memoryReader),
     maxParallel: config.maxParallel,
     logger: ctx.logger ?? console,
   });
@@ -943,6 +998,7 @@ export function apply(ctx, config = {}) {
   void qq.load().catch((error) => ctx.logger?.warn?.('[whale] QQ init failed:', error));
   registerQQFileTool(ctx, qq, core, stateDir, defaultWorkspace);
   registerHistoryTool(ctx);
+  registerMemoryTool(ctx, core);
   ctx.effect(() => () => core.dispose(), 'whale: queue lifecycle');
   ctx.effect(
     () => ctx.webServer.register({

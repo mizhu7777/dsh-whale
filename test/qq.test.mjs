@@ -358,6 +358,24 @@ test('QQ space commands list, create, and update grouped items', async (t) => {
   assert.equal(calls[2].text, '新目标');
   assert.match(sent.at(-1).text, /ok:space-goal/);
 });
+
+test('QQ memory commands read and append durable memory', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return { message: `ok:${msg.action}` };
+  });
+  for (const [index, text] of ['/memory', '/remember 用户喜欢中文简洁汇报'].entries()) {
+    await remote.handleInbound({}, {
+      messageId: `memory-${index}`, senderId: 'OWNER', content: text,
+      replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    });
+  }
+  assert.deepEqual(calls.map((item) => item.action), ['memory', 'remember']);
+  assert.equal(calls[1].text, '用户喜欢中文简洁汇报');
+  assert.match(sent.at(-1).text, /ok:remember/);
+});
 test('a transient image download failure is retried once', async (t) => {
   const { connectors } = fakeConnectors();
   const { remote, calls } = await makeRemote(t, connectors);

@@ -491,3 +491,18 @@ test('spaces group tasks and keep a context brief that later tasks inherit', asy
   await waitFor(() => adapter.calls.length === 2, 'second task');
   await waitFor(() => core.snapshot().tasks[0].space?.context?.includes('T-1'), 'space context inherited');
 });
+
+test('memory keeps a durable line in MEMORY.md and daily notes', async (t) => {
+  const { core, root } = await makeCore();
+  t.after(() => core.dispose());
+  await core.appendMemory('用户偏好中文简洁汇报', { durable: true });
+  await core.appendMemory('今天的临时结论');
+  const brief = await core.readMemoryBrief(4000);
+  assert.match(brief, /长期记忆：/);
+  assert.match(brief, /用户偏好中文简洁汇报/);
+  assert.match(brief, /今日记录：/);
+  assert.match(brief, /今天的临时结论/);
+  const memory = await fs.readFile(path.join(root, 'state', 'memory', 'MEMORY.md'), 'utf8');
+  assert.match(memory, /用户偏好中文简洁汇报/);
+  assert.doesNotMatch(memory, /今天的临时结论/);
+});

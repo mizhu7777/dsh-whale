@@ -425,6 +425,7 @@ export class QQRemote {
         '任务请求权限时：/allow 编号 或 /deny 编号；问你问题时：/answer 编号 选项号',
         '/pause 暂停队列；/resume 继续队列',
         '/spaces 查看事项分组；/space new 名称 | 目标 新建事项；/space goal S-1 | 新目标 修改目标',
+        '/memory 查看长期记忆；/remember 内容 记住一条偏好或结论',
         '/status 查看未结束事项',
         '/help 查看本说明',
       ].join('\n'));
@@ -440,6 +441,21 @@ export class QQRemote {
       await this.send(target, spaces.length
         ? spaces.map((space) => `${space.id}「${space.name}」${space.goal ? ` 目标：${String(space.goal).slice(0, 80)}` : ''}（进行中 ${space.openTaskCount}）`).join('\n')
         : '还没有事项分组。用 /space new 名称 | 目标 创建一个。');
+      return;
+    }
+    if (text === '/memory' || text === '记忆') {
+      const result = await this.onMessage({ action: 'memory' });
+      await this.send(target, result?.message ?? '还没有记录。');
+      return;
+    }
+    const remember = /^\/remember\s+([\s\S]+)$/i.exec(text);
+    if (remember) {
+      const result = await this.onMessage({ action: 'remember', text: remember[1].trim() });
+      await this.send(target, result?.message ?? '已记住。');
+      return;
+    }
+    if (/^\/remember\b/i.test(text)) {
+      await this.send(target, '用法：/remember 要记住的内容。');
       return;
     }
     const newSpace = /^\/space\s+new\s+([^|]+?)(?:\s*\|\s*([\s\S]+))?$/i.exec(text);
