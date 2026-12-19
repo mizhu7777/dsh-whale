@@ -42,6 +42,19 @@ function isInside(file, root) {
 }
 
 function taskPrompt(task, memory = '') {
+  if (task.verifierOf) {
+    return [
+      '你是 Whale 的独立复核会话：只审阅另一个任务交付的结果，不替它继续做工作。',
+      '',
+      String(task.verifierBrief ?? ''),
+      '',
+      '复核要求：',
+      '- 必须实际读取交付物或运行验证，不能只根据原任务的自述下结论；保留你读到的关键证据。',
+      '- 如果不满足要求，指出具体差距；如果交付物缺失、无法读取或无法运行，按未通过处理。',
+      '- 只输出复核结论：单独一行 `VERDICT: PASS` 或 `VERDICT: FAIL`，下面用几句话写理由与证据。',
+      '- 不要修改交付物，不要创建新任务。',
+    ].join('\n');
+  }
   return [
     '你在执行 Whale 派发的独立任务。这是属于这个任务自己的 DSH 会话。',
     '',
@@ -703,7 +716,7 @@ export function createQQMessageHandler(core, assistant, options = {}) {
   const taskOf = (id) => core.state.tasks[String(id ?? '').trim()];
   return async (message) => {
     if (message.action === 'status') {
-      return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status));
+      return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'reviewing', 'awaiting_acceptance'].includes(task.status));
     }
     if (message.action === 'list') {
       return core.snapshot().tasks.slice(0, 20).map((task) => ({

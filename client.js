@@ -197,8 +197,9 @@ window.__ModuleLoader__.load({
     const STATUS = {
       queued: ['排队中', 'queued'],
       starting: ['启动中', 'running'],
-      running: ['执行中', 'running'],
-      awaiting_acceptance: ['等待验收', 'wait'],
+  running: ['执行中', 'running'],
+  reviewing: ['独立复核中', 'wait'],
+  awaiting_acceptance: ['等待验收', 'wait'],
       done: ['已完成', 'done'],
       failed: ['失败', 'failed'],
       cancelled: ['已取消', 'cancelled'],
@@ -265,7 +266,7 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'wh-btn wh-btn-primary wh-btn-small', disabled, onClick: () => act('accept') }, busy === `${task.id}:accept` ? '正在验收…' : '验收通过'),
               h('button', { type: 'button', className: 'wh-btn wh-btn-small wh-btn-danger', disabled, onClick: () => act('cancel') }, '不验收，取消'))
           : null,
-        task.status === 'queued' || task.status === 'starting' || task.status === 'running'
+        task.status === 'queued' || task.status === 'starting' || task.status === 'running' || task.status === 'reviewing'
           ? h('div', { className: 'wh-actions' },
               h('button', { type: 'button', className: 'wh-btn wh-btn-small wh-btn-danger', disabled, onClick: () => act('cancel') }, busy === `${task.id}:cancel` ? '正在取消…' : task.status === 'running' ? '取消任务' : '移出队列'))
           : null,

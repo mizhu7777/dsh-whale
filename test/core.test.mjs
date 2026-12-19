@@ -506,3 +506,41 @@ test('memory keeps a durable line in MEMORY.md and daily notes', async (t) => {
   assert.match(memory, /用户偏好中文简洁汇报/);
   assert.doesNotMatch(memory, /今天的临时结论/);
 });
+
+test('a verify task waits for an independent reviewer before being marked done', async (t) => {
+  const adapter = new FakeAdapter();
+  const { core } = await makeCore(adapter, { maxParallel: 2 });
+  t.after(() => core.dispose());
+  await core.submit({ text: '写季度报告', prepared: { verify: true, acceptance: ['有结论'] } });
+  await waitFor(() => adapter.calls.length === 1, 'parent run');
+  adapter.complete('T-1', '报告已写，含结论');
+  await waitFor(() => core.snapshot().tasks.find((task) => task.id === 'T-1')?.status === 'reviewing', 'reviewing');
+  const verifier = core.snapshot().tasks.find((task) => task.verifierOf === 'T-1');
+  assert.ok(verifier, 'verifier task created');
+  assert.equal(core.snapshot().tasks.find((task) => task.id === 'T-1').verifierTaskId, verifier.id);
+  await waitFor(() => adapter.calls.includes(verifier.id), 'verifier run');
+  adapter.complete(verifier.id, 'VERDICT: PASS\n已读取报告，满足验收要点');
+  await waitFor(() => core.snapshot().tasks.find((task) => task.id === 'T-1')?.status === 'done', 'parent done');
+  const parent = core.snapshot().tasks.find((task) => task.id === 'T-1');
+  assert.equal(parent.reviewVerdict, 'pass');
+  assert.match(parent.summary, /报告已写/);
+  assert.match(parent.reviewNote, /已读取报告/);
+});
+
+test('a failed independent review sends the original task back to failed', async (t) => {
+  const adapter = new FakeAdapter();
+  const { core } = await makeCore(adapter, { maxParallel: 2 });
+  t.after(() => core.dispose());
+  await core.submit({ text: '写架构文档', prepared: { verify: true, acceptance: ['有风险章节'] } });
+  await waitFor(() => adapter.calls.length === 1, 'parent run');
+  adapter.complete('T-1', '文档已写');
+  await waitFor(() => core.snapshot().tasks.find((task) => task.id === 'T-1')?.status === 'reviewing', 'reviewing');
+  const verifier = core.snapshot().tasks.find((task) => task.verifierOf === 'T-1');
+  await waitFor(() => adapter.calls.includes(verifier.id), 'verifier run');
+  adapter.complete(verifier.id, 'VERDICT: FAIL\n缺少风险章节');
+  await waitFor(() => core.snapshot().tasks.find((task) => task.id === 'T-1')?.status === 'failed', 'parent failed');
+  const parent = core.snapshot().tasks.find((task) => task.id === 'T-1');
+  assert.equal(parent.reviewVerdict, 'fail');
+  assert.match(parent.error, /独立复核未通过/);
+  assert.match(parent.error, /缺少风险章节/);
+});

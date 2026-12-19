@@ -311,3 +311,22 @@ test('durable memory reaches the assistant input', async () => {
   assert.match(prompt, /长期记忆/);
   assert.match(prompt, /用户偏好中文简洁汇报/);
 });
+
+test('a dispatch can request independent verification', async () => {
+  let captured;
+  const core = fakeCore();
+  core.state.tasks['T-1'] = { id: 'T-1', title: '写文档', status: 'queued' };
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const assistant = new WhaleAssistant({
+    ctx: fakeContext(JSON.stringify({
+      action: 'dispatch', title: '写文档', brief: '写一份架构文档', acceptance: ['有风险章节'], verify: true,
+    })),
+    core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '写一份架构文档' });
+  assert.equal(result.action, 'dispatch');
+  assert.equal(captured.prepared.verify, true);
+});

@@ -628,7 +628,7 @@ export class QQRemote {
   }
 
   statusLabel(status) {
-    return ({ queued: '排队中', starting: '启动中', running: '执行中', awaiting_acceptance: '等待验收', done: '已完成', failed: '失败', cancelled: '已取消' })[status] ?? status;
+    return ({ queued: '排队中', starting: '启动中', running: '执行中', reviewing: '复核中', awaiting_acceptance: '等待验收', done: '已完成', failed: '失败', cancelled: '已取消' })[status] ?? status;
   }
 
   async notify(text) {

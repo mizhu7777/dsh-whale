@@ -336,7 +336,7 @@ export class WhaleCore {
     return () => { this.listeners.delete(listener); };
   }
 
-  async submit({ text, workdir, prepared, images = [], files = [] } = {}) {
+  async submit({ text, workdir, prepared, images = [], files = [], verifierOf, verifierBrief } = {}) {
     if (this.disposed) throw new Error('Whale is shutting down');
     if (typeof text !== 'string' || !text.trim()) throw invalid('请先写下要完成的任务。');
     const prompt = text.trim();
@@ -351,7 +351,7 @@ export class WhaleCore {
     // A resend inside ten minutes is the same request, not a new task: dispatch
     // twice only when the first attempt failed, was cancelled, or the window passed.
     const key = promptKey(prompt, images);
-    const duplicate = Object.values(this.state.tasks).find((task) => {
+    const duplicate = verifierOf ? undefined : Object.values(this.state.tasks).find((task) => {
       if (!task || ['failed', 'cancelled'].includes(task.status)) return false;
       const createdAt = task.createdAt ?? 0;
       if (this.now() - createdAt > DUPLICATE_WINDOW_MS) return false;
@@ -395,6 +395,11 @@ export class WhaleCore {
     }
     if (Array.isArray(images) && images.length) task.images = structuredClone(images);
     if (Array.isArray(files) && files.length) task.files = structuredClone(files);
+    if (verifierOf) {
+      task.verifierOf = verifierOf;
+      if (verifierBrief) task.verifierBrief = String(verifierBrief).slice(0, 12000);
+    }
+    if (prepared?.verify) task.verify = true;
     this.state.tasks[id] = task;
     if (space) {
       task.space = {
@@ -405,7 +410,7 @@ export class WhaleCore {
     const queued = Object.values(this.state.tasks).filter((item) => item.status === 'queued');
     const waiting = this.state.paused || this.activeCount() >= this.state.maxParallel;
     const queuePosition = waiting ? queued.length : undefined;
-    this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), id, 'request');
+    if (!verifierOf) this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), id, 'request');
     if (prepared?.warning) {
       this.appendFeed('whale', `Whale 助手未能完成执行简报，已按原始需求派发：${String(prepared.warning).slice(0, 500)}`, id, 'notice');
     }
@@ -643,6 +648,10 @@ export class WhaleCore {
         // visible instead of claiming it was stopped.
         const summary = String(result.summary ?? '').trim().slice(0, MAX_SUMMARY);
         if (!summary) throw new Error('执行会话已结束，但没有返回可阅读的结果。');
+        if (task.verifierOf) {
+          await this.finishVerification(task, summary, at);
+          return;
+        }
         if (task.checks?.length) {
           task.checkResults = await runDoneChecks(task.workdir, task.checks);
           const failed = task.checkResults.filter((item) => !item.passed);
@@ -651,6 +660,10 @@ export class WhaleCore {
             const detail = failed.map((item) => `${item.check.file}（${item.check.kind}）${item.detail || '未通过'}`).join('；');
             throw new Error(`完成检查未通过：${detail}`);
           }
+        }
+        if (task.verify) {
+          await this.enterReview(task, summary, at);
+          return;
         }
         const lateCancel = task.cancelRequested === true;
         task.status = 'done';
@@ -675,7 +688,8 @@ export class WhaleCore {
         const delivered = task.deliverables?.length
           ? `\n\n交付物：\n${task.deliverables.map((item) => `- ${item.path}`).join('\n')}`
           : '';
-        this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}${delivered}`, task.id, 'result');
+        const sessionLine = task.sessionId ? `\n\n会话：${task.sessionId}` : '';
+        this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}${delivered}${sessionLine}`, task.id, 'result');
         if (task.spaceId) {
           const when = new Date(at).toISOString().slice(0, 10);
           await this.appendSpaceNote(task.spaceId, `- ${when} ${task.id}「${task.title}」完成：${summary.replace(/\s+/g, ' ').slice(0, 300)}`).catch((error) => {
@@ -728,6 +742,95 @@ export class WhaleCore {
     const task = this.state.tasks[id];
     if (!task) throw invalid('找不到这个事项。');
     return task;
+  }
+
+  /** Gate a finished task on an independent review session before marking it done. */
+  async enterReview(task, summary, at) {
+    task.status = 'reviewing';
+    task.reviewSummary = summary;
+    task.reviewedAt = at;
+    task.updatedAt = at;
+    delete task.verifierTaskId;
+    const deliverables = task.deliverables?.length
+      ? `\n交付物：\n${task.deliverables.map((item) => `- ${item.path}`).join('\n')}`
+      : '';
+    const acceptance = task.acceptance?.length
+      ? `\n验收要点：\n${task.acceptance.map((item) => `- ${item}`).join('\n')}`
+      : '';
+    const brief = [
+      `原任务：${task.id}「${task.title}」`,
+      `工作目录：${task.workdir}`,
+      `原任务摘要：\n${summary.slice(0, 4000)}`,
+      deliverables,
+      acceptance,
+      '',
+      '请独立复核：实际读取/运行交付物，核对它是否满足原任务要求与验收要点；不要采信摘要里的自述。',
+      '最后只输出复核结论，格式必须是一行 `VERDICT: PASS` 或 `VERDICT: FAIL`，随后可写理由与证据。',
+    ].filter(Boolean).join('\n');
+    const snapshot = await this.submit({
+      text: `独立复核 ${task.id}「${task.title}」`,
+      workdir: task.workdir,
+      verifierOf: task.id,
+      verifierBrief: brief,
+      prepared: { title: `复核 ${task.title}` },
+    });
+    task.verifierTaskId = snapshot.submittedId;
+    task.updatedAt = at;
+    this.appendFeed('whale', `「${task.title}」交付完成，已交给独立复核会话审阅；通过后才标记完成。`, task.id, 'notice');
+    await this.save();
+  }
+
+  /** Settle the parent task from an independent reviewer's verdict. */
+  async finishVerification(verifier, summary, at) {
+    const parent = verifier.verifierOf ? this.state.tasks[verifier.verifierOf] : undefined;
+    verifier.status = 'done';
+    verifier.summary = summary;
+    verifier.endedAt = at;
+    verifier.updatedAt = at;
+    verifier.autoAccepted = true;
+    verifier.acceptedAt = at;
+    delete verifier.verifierOf;
+    if (!parent) {
+      this.appendFeed('whale', `复核会话 ${verifier.id} 完成，但原任务已不存在。`, verifier.id, 'notice');
+      return;
+    }
+    const pass = /VERDICT:\s*PASS/i.test(summary);
+    const fail = /VERDICT:\s*FAIL/i.test(summary);
+    if (pass) {
+      parent.status = 'done';
+      parent.summary = parent.reviewSummary ?? summary;
+      parent.reviewVerdict = 'pass';
+      parent.reviewNote = summary.slice(0, 2000);
+      parent.acceptedAt = at;
+      parent.autoAccepted = true;
+      parent.error = undefined;
+      parent.endedAt = at;
+      parent.updatedAt = at;
+      delete parent.stalled;
+      delete parent.stallNotifiedAt;
+      const delivered = parent.deliverables?.length
+        ? `\n\n交付物：\n${parent.deliverables.map((item) => `- ${item.path}`).join('\n')}`
+        : '';
+      const sessionLine = parent.sessionId ? `\n\n会话：${parent.sessionId}` : '';
+      this.appendFeed('whale', `「${parent.title}」已完成（独立复核通过）。\n\n${parent.summary}${delivered}${sessionLine}`, parent.id, 'result');
+      if (parent.spaceId) {
+        const when = new Date(at).toISOString().slice(0, 10);
+        await this.appendSpaceNote(parent.spaceId, `- ${when} ${parent.id}「${parent.title}」完成（复核通过）：${parent.summary.replace(/\s+/g, ' ').slice(0, 300)}`).catch(() => {});
+      }
+    } else {
+      parent.status = 'failed';
+      parent.reviewVerdict = fail ? 'fail' : 'unknown';
+      parent.reviewNote = summary.slice(0, 2000);
+      parent.error = fail
+        ? `独立复核未通过：${summary.replace(/\s+/g, ' ').slice(0, 1000)}`
+        : '独立复核没有给出 PASS/FAIL 结论，按未通过处理。';
+      parent.endedAt = at;
+      parent.updatedAt = at;
+      delete parent.stalled;
+      delete parent.stallNotifiedAt;
+      this.appendFeed('whale', `任务「${parent.title}」未能完成：${parent.error}`, parent.id, 'error');
+    }
+    delete parent.reviewSummary;
   }
 
   markCancelled(task, at = this.now(), text = `任务「${task.title}」已取消。`) {
@@ -796,6 +899,10 @@ export class WhaleCore {
     delete task.availableAt;
     delete task.autoRetryCount;
     delete task.checkResults;
+    delete task.reviewSummary;
+    delete task.reviewVerdict;
+    delete task.reviewNote;
+    delete task.verifierTaskId;
     this.appendFeed('user', prompt + imagesSuffix(images) + filesSuffix(files), task.id, 'followup');
     await this.save();
     void this.pump();
@@ -817,10 +924,34 @@ export class WhaleCore {
 
   async cancelTask(id) {
     const task = this.findTask(id);
-    if (!['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status)) {
+    if (!['queued', 'starting', 'running', 'awaiting_acceptance', 'reviewing'].includes(task.status)) {
       throw invalid('这个状态的任务不能取消。');
     }
     const at = this.now();
+    if (task.status === 'reviewing') {
+      const verifier = task.verifierTaskId ? this.state.tasks[task.verifierTaskId] : undefined;
+      if (verifier && ['queued', 'starting', 'running'].includes(verifier.status)) {
+        verifier.cancelRequested = true;
+        if (verifier.status === 'running') {
+          try { await this.adapter.cancel(verifier.sessionId); } catch {}
+        } else {
+          this.markCancelled(verifier, at, `复核任务 ${verifier.id} 已随原任务取消。`);
+        }
+      }
+      task.status = 'cancelled';
+      task.error = undefined;
+      task.endedAt = at;
+      task.updatedAt = at;
+      delete task.cancelRequested;
+      delete task.reviewSummary;
+      delete task.verifierTaskId;
+      delete task.pendingFollowUp;
+      delete task.stalled;
+      delete task.stallNotifiedAt;
+      this.appendFeed('whale', `任务「${task.title}」已取消（含其复核任务）。`, task.id, 'notice');
+      await this.save();
+      return this.snapshot();
+    }
     if (task.status === 'running' || task.status === 'starting') {
       task.cancelRequested = true;
       task.updatedAt = at;
@@ -861,6 +992,10 @@ export class WhaleCore {
     delete task.availableAt;
     delete task.autoRetryCount;
     delete task.checkResults;
+    delete task.reviewSummary;
+    delete task.reviewVerdict;
+    delete task.reviewNote;
+    delete task.verifierTaskId;
     task.updatedAt = at;
     this.appendFeed('whale', `已重新排队：${task.title}`, task.id, 'notice');
     await this.save();
