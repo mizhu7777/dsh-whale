@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { WhaleAssistant } from '../assistant.js';
 
@@ -63,6 +66,8 @@ test('a dispatch decision creates one task with a brief and acceptance points', 
   assert.equal(captured.prepared.brief, '汇总本周工作并生成 Markdown');
   assert.deepEqual(captured.prepared.acceptance, ['包含三项工作']);
   assert.match(result.message, /T-1/);
+  assert.match(result.message, /完成后把结果发你/);
+  assert.doesNotMatch(result.message, /验收/);
 });
 
 test('an unparseable assistant answer falls back to dispatching the original request', async () => {
@@ -130,4 +135,44 @@ test('a same-work message for a still-running task answers without creating or c
   assert.match(result.message, /没有新建任务/);
   assert.equal(continued, false);
   assert.equal(submitted, false);
+});
+
+test('pasted images reach the assistant model and the dispatched task', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-assistant-'));
+  try {
+    const imagePath = path.join(dir, 'shot.png');
+    const bytes = Buffer.from('fake-png-bytes');
+    await fs.writeFile(imagePath, bytes);
+
+    const requests = [];
+    let captured;
+    const core = fakeCore();
+    core.state.tasks['T-1'] = { id: 'T-1', title: '看截图', status: 'queued' };
+    core.submit = async (input) => {
+      captured = input;
+      return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+    };
+    const assistant = new WhaleAssistant({
+      ctx: fakeContext(JSON.stringify({
+        action: 'dispatch', title: '看截图', brief: '按截图修复问题', acceptance: ['界面恢复正常'],
+      }), requests),
+      core, getCatalog: async () => catalog, logger: { warn() {} },
+    });
+
+    const images = [{ id: 'a.png', path: imagePath, mediaType: 'image/png', name: 'shot.png', bytes: bytes.length }];
+    const result = await assistant.handleMessage({ text: '看看这个界面哪里不对', images });
+
+    const content = requests[0].messages[0].content;
+    assert.equal(content[0].type, 'text');
+    assert.match(content[0].text, /附带 1 张用户粘贴的图片/);
+    assert.equal(content[1].type, 'image');
+    assert.equal(content[1].mediaType, 'image/png');
+    assert.equal(content[1].data, bytes.toString('base64'));
+    assert.equal(content[1].name, 'shot.png');
+    assert.equal(captured.images.length, 1);
+    assert.equal(captured.images[0].path, imagePath);
+    assert.equal(result.action, 'dispatch');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
 });

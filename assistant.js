@@ -3,6 +3,8 @@
  * never a second agent runtime: it classifies one user request into either a
  * direct reply or one independent task brief for the existing queue.
  */
+import fs from 'node:fs';
+
 const SYSTEM = [
   '你是 Whale，一位中文 AI 任务管家。你只接收用户一条消息并做决策，不能直接调用工具。',
   '返回严格 JSON（不要 markdown 代码块、不要额外说明），格式只能是以下之一：',
@@ -21,7 +23,15 @@ const SYSTEM = [
   '- workdir 仅在用户明确指定目录时填写；否则省略。',
   '- continue 的 brief 可省略；原执行会话保留之前的对话上下文。',
   '- 不要声称已经完成执行；执行由 Whale 队列安排。',
+  '- 你的回复保持简洁：默认 1–3 句自然语言，不写标题、表格或长清单；需要用户补充信息时只问一个具体问题。',
 ].join('\n');
+
+/** Feed marker for a request that carried pasted images. */
+function imageMarker(images) {
+  if (!images.length) return '';
+  const names = images.map((item) => item.name || '图片').join('、');
+  return `\n\n[附带图片 ${images.length} 张：${names}]`;
+}
 
 export class WhaleAssistant {
   constructor({ ctx, core, getCatalog, logger = console }) {
@@ -31,7 +41,18 @@ export class WhaleAssistant {
     this.logger = logger;
   }
 
-  async complete(prompt, route) {
+  async complete(prompt, route, images = []) {
+    const content = [{ type: 'text', text: prompt }];
+    for (const image of images) {
+      const bytes = await fs.promises.readFile(image.path).catch(() => null);
+      if (!bytes) continue;
+      content.push({
+        type: 'image',
+        mediaType: image.mediaType,
+        data: bytes.toString('base64'),
+        ...(image.name ? { name: image.name } : {}),
+      });
+    }
     const chunks = [];
     let text = '';
     let terminal;
@@ -41,7 +62,7 @@ export class WhaleAssistant {
       model: route.model,
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
       system: SYSTEM,
-      messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
+      messages: [{ role: 'user', content }],
       maxTokens: 1800,
     })) {
       if (chunk.type === 'text-delta') { text += chunk.text; chunks.push(chunk.text); }
@@ -98,10 +119,12 @@ export class WhaleAssistant {
    * Handle one incoming command. UI and QQ both reach this same path, so a
    * QQ task is owned, tracked and displayed in Whale exactly like a web task.
    */
-  async handleMessage({ text, workdir, source = 'web', signal }) {
+  async handleMessage({ text, workdir, source = 'web', signal, images = [] }) {
     const original = typeof text === 'string' ? text.trim() : '';
     if (!original) {
-      const error = new Error('请先写下要完成的任务。');
+      const error = new Error(images.length
+        ? '请先写下要完成的任务，再附加截图说明要做什么。'
+        : '请先写下要完成的任务。');
       error.status = 400;
       throw error;
     }
@@ -128,6 +151,7 @@ export class WhaleAssistant {
       `来源：${source === 'qq' ? 'QQ 私聊' : 'Whale 网页主对话框'}`,
       `默认工作区：${this.core.state.defaultWorkspace}`,
       workdir ? `用户本次填写的执行目录：${workdir}` : '',
+      images.length ? `本次消息附带 ${images.length} 张用户粘贴的图片（${images.map((item) => item.name || '图片').join('、')}），需要看清图片内容再判断意图；任务执行时这些图片也会一并交给执行会话。` : '',
       context.length ? `已有事项（判断是否续做同一事项时参考）：${JSON.stringify(context)}` : '',
       '用户消息：',
       original,
@@ -136,16 +160,17 @@ export class WhaleAssistant {
     let decision;
     let warning;
     try {
-      const raw = await this.complete(input, route);
+      const raw = await this.complete(input, route, images);
       decision = this.parse(raw);
     } catch (error) {
       warning = `助手分类失败，已按原话直接派发（${error?.message ?? error}）。`;
+      if (images.length) warning += ' 图片仍会交给执行会话。';
       this.logger.warn?.('[whale] assistant classification failed:', error?.message ?? error);
       decision = { action: 'dispatch', title: '', brief: '', acceptance: [] };
     }
 
     if (decision.action === 'reply') {
-      this.core.appendFeed('user', original, undefined, 'request');
+      this.core.appendFeed('user', original + imageMarker(images), undefined, 'request');
       this.core.appendFeed('whale', decision.message, undefined, 'result');
       await this.core.save();
       return { action: 'reply', message: decision.message };
@@ -155,7 +180,7 @@ export class WhaleAssistant {
       const task = this.core.state.tasks[decision.taskId];
       if (!task) {
         const message = `没有找到要续做的事项 ${decision.taskId}，本次未新建任务。`;
-        this.core.appendFeed('user', original, undefined, 'request');
+        this.core.appendFeed('user', original + imageMarker(images), undefined, 'request');
         this.core.appendFeed('whale', message, undefined, 'notice');
         await this.core.save();
         return { action: 'reply', message };
@@ -170,11 +195,12 @@ export class WhaleAssistant {
       try {
         await this.core.continueTask(task.id, {
           text: original,
+          ...(images.length ? { images } : {}),
           ...(decision.brief ? { prepared: { brief: decision.brief } } : {}),
         });
       } catch (error) {
         const message = `未能并入已有事项 ${task.id}「${task.title}」：${error?.message ?? error}。本次没有新建任务。`;
-        this.core.appendFeed('user', original, task.id, 'followup');
+        this.core.appendFeed('user', original + imageMarker(images), task.id, 'followup');
         this.core.appendFeed('whale', message, task.id, 'notice');
         await this.core.save();
         return { action: 'reply', message, taskId: task.id };
@@ -189,6 +215,7 @@ export class WhaleAssistant {
     const snapshot = await this.core.submit({
       text: original,
       workdir: chosenDir,
+      ...(images.length ? { images } : {}),
       prepared: {
         ...(decision.title ? { title: decision.title } : {}),
         ...(decision.brief ? { brief: decision.brief } : {}),
@@ -198,8 +225,8 @@ export class WhaleAssistant {
     });
     const task = snapshot.submittedId ? this.core.state.tasks[snapshot.submittedId] : undefined;
     const message = task
-      ? `已交给 Whale 执行：${task.id}「${task.title}」。任务会在独立 DSH 会话中运行，完成后回来等你验收。`
-      : '已交给 Whale 执行，完成后会回来等你验收。';
+      ? `已交给 Whale 执行：${task.id}「${task.title}」。完成后把结果发你。`
+      : '已交给 Whale 执行，完成后把结果发你。';
     this.core.appendFeed('whale', message, task?.id, 'accepted');
     await this.core.save();
     return { action: 'dispatch', message, taskId: task?.id };

@@ -17,6 +17,13 @@ function invalid(message) {
   return error;
 }
 
+/** Human-readable marker appended to a feed item that carried pasted images. */
+function imagesSuffix(images) {
+  if (!Array.isArray(images) || images.length === 0) return '';
+  const names = images.map((item) => String(item?.name ?? '').trim() || '图片').join('、');
+  return `\n\n[附带图片 ${images.length} 张：${names}]`;
+}
+
 function defaultSettings() {
   return {
     assistantModel: null,
@@ -125,7 +132,7 @@ export class WhaleCore {
       task.acceptedAt = task.endedAt ?? this.now();
       task.autoAccepted = true;
       task.updatedAt = this.now();
-      this.appendFeed('whale', `已自动通过验收：${task.title}`, task.id, 'notice');
+        this.appendFeed('whale', `已标记为完成：${task.title}`, task.id, 'notice');
       accepted = true;
     }
     if (recovered || accepted) this.writeAtomic(JSON.stringify(this.state, null, 2));
@@ -165,6 +172,22 @@ export class WhaleCore {
     const text = JSON.stringify(this.state, null, 2);
     const run = this.saveChain.then(async () => {
       if (this.disposed) return;
+      const temp = `${this.stateFile}.${process.pid}.${this.now()}.tmp`;
+      await fsp.writeFile(temp, text, 'utf8');
+      await fsp.rename(temp, this.stateFile);
+    });
+    this.saveChain = run.catch(() => {});
+    return run;
+  }
+
+  /**
+   * Persist a terminal task state even when Whale is already disposing.
+   * Queued writes are ordered on the same chain, so a reload cannot load a
+   * stale record for a task that just finished.
+   */
+  async saveFinal() {
+    const text = JSON.stringify(this.state, null, 2);
+    const run = this.saveChain.then(async () => {
       const temp = `${this.stateFile}.${process.pid}.${this.now()}.tmp`;
       await fsp.writeFile(temp, text, 'utf8');
       await fsp.rename(temp, this.stateFile);
@@ -213,7 +236,7 @@ export class WhaleCore {
     return () => { this.listeners.delete(listener); };
   }
 
-  async submit({ text, workdir, prepared } = {}) {
+  async submit({ text, workdir, prepared, images = [] } = {}) {
     if (this.disposed) throw new Error('Whale is shutting down');
     if (typeof text !== 'string' || !text.trim()) throw invalid('请先写下要完成的任务。');
     const prompt = text.trim();
@@ -241,8 +264,9 @@ export class WhaleCore {
     if (Array.isArray(prepared?.acceptance)) {
       task.acceptance = prepared.acceptance.filter((x) => typeof x === 'string').slice(0, 6).map((x) => x.slice(0, 500));
     }
+    if (Array.isArray(images) && images.length) task.images = structuredClone(images);
     this.state.tasks[id] = task;
-    this.appendFeed('user', prompt, id, 'request');
+    this.appendFeed('user', prompt + imagesSuffix(images), id, 'request');
     if (prepared?.warning) {
       this.appendFeed('whale', `Whale 助手未能完成执行简报，已按原始需求派发：${String(prepared.warning).slice(0, 500)}`, id, 'notice');
     }
@@ -344,9 +368,9 @@ export class WhaleCore {
         task.updatedAt = at;
         delete task.cancelRequested;
         if (lateCancel) {
-          this.appendFeed('whale', `取消请求到达时「${task.title}」已执行完成，结果已保留并自动通过验收。`, task.id, 'notice');
+          this.appendFeed('whale', `取消请求到达时「${task.title}」已执行完成，结果已保留。`, task.id, 'notice');
         }
-        this.appendFeed('whale', `「${task.title}」执行完成，已自动通过验收。\n\n${summary}`, task.id, 'result');
+        this.appendFeed('whale', `「${task.title}」已完成。\n\n${summary}`, task.id, 'result');
       } else if (task.cancelRequested || result.outcome === 'aborted') {
         this.markCancelled(task, at);
       } else {
@@ -365,10 +389,10 @@ export class WhaleCore {
       task.updatedAt = at;
       if (!task.cancelRequested) this.logger.warn?.(`[whale] task ${task.id} failed: ${task.error}`);
     } finally {
-      if (!this.disposed) {
-        try { await this.save(); } catch (error) { this.logger.error?.('[whale] final save failed:', error); }
-        void this.pump();
-      }
+      // A reload can land between the final turn and this write; dropping the
+      // terminal state here would make the task look unfinished on restart.
+      try { await this.saveFinal(); } catch (error) { this.logger.error?.('[whale] final save failed:', error); }
+      if (!this.disposed) void this.pump();
     }
   }
 
@@ -389,7 +413,7 @@ export class WhaleCore {
     this.appendFeed('whale', text, task.id, 'notice');
   }
 
-  async continueTask(id, { text, prepared } = {}) {
+  async continueTask(id, { text, prepared, images = [] } = {}) {
     if (this.disposed) throw new Error('Whale is shutting down');
     const task = this.findTask(id);
     if (task.status === 'cancelled') throw invalid('这个事项已取消，不能继续。');
@@ -409,15 +433,20 @@ export class WhaleCore {
       if (task.sessionId && task.pendingFollowUp) {
         const combined = `${task.pendingFollowUp.text}\n\n${prompt}`;
         if (combined.length > MAX_PROMPT) throw invalid(`补充要求太长，请控制在 ${MAX_PROMPT} 个字符以内。`);
-        task.pendingFollowUp = { ...task.pendingFollowUp, text: combined, ...(brief ? { brief: [task.pendingFollowUp.brief, brief].filter(Boolean).join('\n\n').slice(0, 12000) } : {}) };
+        task.pendingFollowUp = {
+          ...task.pendingFollowUp,
+          text: combined,
+          ...(brief ? { brief: [task.pendingFollowUp.brief, brief].filter(Boolean).join('\n\n').slice(0, 12000) } : {}),
+          ...(images.length ? { images: [...(task.pendingFollowUp.images ?? []), ...images] } : {}),
+        };
       }
       task.updatedAt = at;
-      this.appendFeed('user', prompt, task.id, 'followup');
+      this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
       await this.save();
       return { ...this.snapshot(), continuedId: task.id };
     }
     if (task.sessionId) {
-      task.pendingFollowUp = { text: prompt, at, ...(brief ? { brief } : {}) };
+      task.pendingFollowUp = { text: prompt, at, ...(brief ? { brief } : {}), ...(images.length ? { images } : {}) };
     }
     task.status = 'queued';
     task.updatedAt = at;
@@ -426,7 +455,7 @@ export class WhaleCore {
     delete task.acceptedAt;
     delete task.endedAt;
     delete task.cancelRequested;
-    this.appendFeed('user', prompt, task.id, 'followup');
+    this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
     await this.save();
     void this.pump();
     return { ...this.snapshot(), continuedId: task.id };

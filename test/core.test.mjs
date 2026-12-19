@@ -31,7 +31,10 @@ class FakeAdapter {
   }
 
   async continue(task, followUp, hooks) {
-    this.continuations.push({ id: task.id, sessionId: task.sessionId, text: followUp.text, brief: followUp.brief });
+    this.continuations.push({
+      id: task.id, sessionId: task.sessionId, text: followUp.text, brief: followUp.brief,
+      ...(followUp.images?.length ? { images: followUp.images } : {}),
+    });
     const gate = deferred();
     this.gates.set(task.id, { ...gate, sessionId: task.sessionId, hooks });
     await hooks.onSession(task.sessionId);
@@ -107,7 +110,8 @@ test('submission auto-dispatches, respects maxParallel, returns report and auto-
   const whaleReplies = state.feed.filter((item) => item.role === 'whale' && item.taskId === 'T-1' && item.kind === 'result');
   assert.equal(whaleReplies.length, 1);
   assert.match(whaleReplies[0].text, /Checked the deliverable/);
-  assert.match(whaleReplies[0].text, /已自动通过验收/);
+  assert.match(whaleReplies[0].text, /已完成/);
+  assert.doesNotMatch(whaleReplies[0].text, /验收/);
   assert.deepEqual(adapter.calls, ['T-1', 'T-2', 'T-3']);
   await assert.rejects(() => core.acceptTask('T-1'), /等待验收/);
 });
@@ -333,5 +337,27 @@ test('legacy awaiting_acceptance tasks are auto-accepted once when loaded', asyn
   assert.equal(task.status, 'done');
   assert.equal(task.autoAccepted, true);
   assert.ok(task.acceptedAt);
-  assert.equal(loaded.snapshot().feed.filter((item) => /已自动通过验收/.test(item.text) && item.kind === 'notice').length, 1);
+  assert.equal(loaded.snapshot().feed.filter((item) => /已标记为完成/.test(item.text) && item.kind === 'notice').length, 1);
+});
+
+test('pasted images are stored on the task, shown in the feed, and forwarded on continuation', async (t) => {
+  const { core, adapter } = await makeCore();
+  t.after(() => core.dispose());
+  const images = [{ id: 'a.png', path: 'C:/tmp/a.png', mediaType: 'image/png', name: 'a.png', bytes: 10 }];
+
+  await core.submit({ text: '看看这个界面', images });
+  await waitFor(() => adapter.calls.length === 1, 'first dispatch');
+  const queued = core.snapshot();
+  assert.equal(queued.tasks[0].images.length, 1);
+  assert.equal(queued.tasks[0].images[0].name, 'a.png');
+  const request = queued.feed.find((item) => item.role === 'user' && item.kind === 'request');
+  assert.match(request.text, /附带图片 1 张：a\.png/);
+
+  adapter.complete('T-1', 'done');
+  await waitFor(() => core.snapshot().tasks[0].status === 'done', 'done');
+
+  await core.continueTask('T-1', { text: '再按这张图改一下', images });
+  await waitFor(() => adapter.continuations.length === 1, 'continuation');
+  assert.equal(adapter.continuations[0].images.length, 1);
+  assert.equal(adapter.continuations[0].images[0].path, 'C:/tmp/a.png');
 });

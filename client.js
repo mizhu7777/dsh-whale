@@ -53,6 +53,11 @@ window.__ModuleLoader__.load({
 .wh-path-hint{font-size:11px;color:var(--dsw-alias-label-secondary);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .wh-composer-foot{display:flex;align-items:center;gap:12px}
 .wh-composer-hint{flex:1;min-width:0;font-size:11px;color:var(--dsw-alias-label-secondary)}
+.wh-attach-row{display:flex;flex-wrap:wrap;gap:8px}
+.wh-attach{position:relative;width:64px;height:64px;flex:none;border-radius:9px;overflow:hidden;border:1px solid var(--dsw-alias-border-l2);background:var(--dsw-alias-bg-base)}
+.wh-attach img{width:100%;height:100%;object-fit:cover;display:block}
+.wh-attach-remove{position:absolute;top:2px;right:2px;width:18px;height:18px;padding:0;border:0;border-radius:50%;background:rgba(0,0,0,.62);color:#fff;font-size:12px;line-height:18px;cursor:pointer}
+.wh-attach-remove:hover{background:rgba(0,0,0,.8)}
 .wh-right-head{flex:none;padding:18px 20px 12px;display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .wh-right-head h2{margin:0;font-size:15px;font-weight:650}
 .wh-count{font-size:11px;line-height:1.4;color:var(--dsw-alias-label-secondary);padding:2px 7px;border-radius:999px;background:color-mix(in srgb,var(--dsw-alias-label-primary) 7%,transparent)}
@@ -175,6 +180,20 @@ window.__ModuleLoader__.load({
       return value;
     }
 
+    /** Read one pasted image as bare base64 (no data-URL prefix). */
+    function readImageBase64(file) {
+      return new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          const result = String(reader.result ?? '');
+          const comma = result.indexOf(',');
+          resolve(comma >= 0 ? result.slice(comma + 1) : result);
+        };
+        reader.onerror = () => reject(new Error('无法读取图片内容。'));
+        reader.readAsDataURL(file);
+      });
+    }
+
     const STATUS = {
       queued: ['排队中', 'queued'],
       starting: ['启动中', 'running'],
@@ -197,12 +216,12 @@ window.__ModuleLoader__.load({
       return h('div', { className: 'wh-empty' },
         h('div', { className: 'wh-empty-mark' }, h(Mark, { size: 46 })),
         h('h2', null, '把事交给 Whale'),
-        h('p', null, '说清目标，Whale 会先理解需求，再建立独立 DSH 会话在后台执行，完成后把结论带回来等你验收。'),
+        h('p', null, '说清目标，Whale 会先理解需求，再建立独立 DSH 会话在后台执行，完成后把结论带回来。'),
         h('div', { className: 'wh-empty-points' },
           h('span', null, '一个入口'),
           h('span', null, '自动理解'),
           h('span', null, '独立会话'),
-          h('span', null, '你来验收')));
+          h('span', null, '结果可查')));
     }
 
     function Message({ item }) {
@@ -233,8 +252,8 @@ window.__ModuleLoader__.load({
           : null,
         task.summary && (task.status === 'awaiting_acceptance' || task.status === 'done')
           ? task.status === 'awaiting_acceptance'
-            ? h('div', { className: 'wh-report', tabIndex: 0, 'aria-label': '交付报告' }, task.summary)
-            : h('details', { className: 'wh-details' }, h('summary', null, '查看交付报告'), h('div', { className: 'wh-report' }, task.summary))
+        ? h('div', { className: 'wh-report', tabIndex: 0, 'aria-label': '任务结果' }, task.summary)
+        : h('details', { className: 'wh-details' }, h('summary', null, '查看结果'), h('div', { className: 'wh-report' }, task.summary))
           : null,
         task.error ? h('div', { className: 'wh-error-text' }, task.error) : null,
         h('div', { className: 'wh-meta' },
@@ -597,6 +616,7 @@ window.__ModuleLoader__.load({
       const [busy, setBusy] = useState(null);
       const [loadError, setLoadError] = useState(null);
       const [actionError, setActionError] = useState(null);
+      const [attachments, setAttachments] = useState([]);
       const scrollRef = useRef(null);
 
       useEffect(() => {
@@ -642,19 +662,75 @@ window.__ModuleLoader__.load({
       async function submit(event) {
         if (event) event.preventDefault();
         if (busy !== null) return;
-        if (!text.trim()) { setActionError('请先写下要完成的任务。'); return; }
+        if (!text.trim()) {
+          setActionError(attachments.length
+            ? '请先写下要完成的任务，再附加截图说明要做什么。'
+            : '请先写下要完成的任务。');
+          return;
+        }
         setBusy('submit'); setActionError(null);
         let submitted = false;
         try {
-          await api('submit', { text, workdir });
+          const images = [];
+          for (const item of attachments) {
+            const data = await readImageBase64(item.file);
+            const uploaded = await api('upload-image', { mediaType: item.mediaType, name: item.name, data });
+            images.push({ id: uploaded.id, name: item.name });
+          }
+          await api('submit', { text, workdir, images });
           submitted = true;
           setText('');
+          for (const item of attachments) URL.revokeObjectURL(item.preview);
+          setAttachments([]);
           const next = await api('state');
           setSnapshot(next);
         } catch (error) {
           const message = error?.message ? String(error.message) : String(error);
           setActionError(submitted ? `任务已提交，但状态刷新失败：${message}。页面会自动重试刷新，请不要重复提交。` : message);
         } finally { setBusy(null); }
+      }
+
+      function addImages(fileList) {
+        const files = Array.from(fileList ?? []).filter((file) => file && file.size > 0);
+        if (!files.length) return;
+        const accepted = [];
+        let problem = null;
+        for (const file of files) {
+          if (!/^image\/(png|jpeg|webp|gif)$/.test(file.type)) {
+            problem = '只支持 PNG、JPEG、WebP、GIF 图片。';
+            continue;
+          }
+          if (file.size > 10 * 1024 * 1024) {
+            problem = `图片「${file.name || '截图'}」超过 10 MB，未添加。`;
+            continue;
+          }
+          accepted.push({
+            file,
+            name: file.name || '截图',
+            mediaType: file.type,
+            preview: URL.createObjectURL(file),
+          });
+        }
+        if (!accepted.length) { if (problem) setActionError(problem); return; }
+        const room = 4 - attachments.length;
+        if (room <= 0) { setActionError('一次最多附带 4 张图片。'); return; }
+        if (accepted.length > room) problem = '一次最多附带 4 张图片，多余的已忽略。';
+        setActionError(problem);
+        setAttachments([...attachments, ...accepted.slice(0, room)]);
+      }
+
+      function removeImage(index) {
+        const target = attachments[index];
+        if (target?.preview) URL.revokeObjectURL(target.preview);
+        setAttachments(attachments.filter((_, position) => position !== index));
+      }
+
+      function onComposerPaste(event) {
+        const files = event.clipboardData?.files;
+        if (files && files.length) {
+          event.preventDefault();
+          addImages(files);
+        }
       }
 
       function onComposerKeyDown(event) {
@@ -703,7 +779,16 @@ window.__ModuleLoader__.load({
               !snapshot ? h('div', { className: 'wh-empty' }, '正在读取 Whale 状态…')
                 : snapshot.feed.length === 0 ? h(EmptyChat)
                   : snapshot.feed.map((item) => h(Message, { key: item.id, item }))),
-            h('form', { className: 'wh-composer', onSubmit: submit },
+            h('form', {
+              className: 'wh-composer', onSubmit: submit,
+              onDragOver: (event) => {
+                if (Array.from(event.dataTransfer?.types ?? []).includes('Files')) event.preventDefault();
+              },
+              onDrop: (event) => {
+                const files = event.dataTransfer?.files;
+                if (files && files.length) { event.preventDefault(); addImages(files); }
+              },
+            },
               h('input', {
                 className: 'wh-input', type: 'text', value: workdir, disabled: busy !== null,
                 placeholder: '执行目录（可选，留空使用 Whale 工作区）',
@@ -711,15 +796,26 @@ window.__ModuleLoader__.load({
                 onChange: (event) => setWorkdir(event.target.value),
               }),
               snapshot ? h('div', { className: 'wh-path-hint', title: snapshot.defaultWorkspace }, `默认工作区：${snapshot.defaultWorkspace}`) : null,
+              attachments.length
+                ? h('div', { className: 'wh-attach-row', 'aria-label': '已附带的图片' },
+                    attachments.map((item, index) => h('div', { key: `${index}-${item.name}`, className: 'wh-attach' },
+                      h('img', { src: item.preview, alt: item.name, title: item.name }),
+                      h('button', {
+                        type: 'button', className: 'wh-attach-remove', disabled: busy !== null,
+                        title: '移除图片', 'aria-label': `移除图片 ${item.name}`,
+                        onClick: () => removeImage(index),
+                      }, '×'))))
+                : null,
               h('textarea', {
                 className: 'wh-textarea', rows: 3, value: text, disabled: busy !== null,
-                placeholder: '例如：把这份季度资料整理成一页中文汇报并保存成 Markdown 文件……',
+                placeholder: '例如：把这份季度资料整理成一页中文汇报并保存成 Markdown 文件……（可直接粘贴截图）',
                 'aria-label': '任务说明',
                 onChange: (event) => setText(event.target.value),
                 onKeyDown: onComposerKeyDown,
+                onPaste: onComposerPaste,
               }),
               h('div', { className: 'wh-composer-foot' },
-                h('div', { className: 'wh-composer-hint' }, `Ctrl + Enter 派发 · Whale 助手先理解需求，复杂工作交给独立 DSH 会话${snapshot ? ` · 最多并行 ${snapshot.maxParallel} 项` : ''}`),
+                h('div', { className: 'wh-composer-hint' }, `Ctrl + Enter 派发 · 可粘贴或拖入截图（最多 4 张，单张 ≤10 MB）· Whale 助手先理解需求，复杂工作交给独立 DSH 会话${snapshot ? ` · 最多并行 ${snapshot.maxParallel} 项` : ''}`),
                 h('button', { type: 'submit', className: 'wh-btn wh-btn-primary', disabled: busy !== null || !snapshot || !text.trim() },
                   busy === 'submit' ? 'Whale 正在理解…' : '交给 Whale')))),
           view === 'settings'

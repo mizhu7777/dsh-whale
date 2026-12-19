@@ -8,15 +8,24 @@ import { QQRemote } from '../qq.js';
 
 function fakeConnectors(events = {}) {
   const sent = [];
+  const media = [];
   class FakeQQBot {
     constructor() { this.handlers = new Map(); }
     on(name, fn) { this.handlers.set(name, fn); }
     async start() { events.started = true; }
     stop() { events.stopped = true; }
     async sendText(target, text) { sent.push({ target, text }); }
+    async sendImage(target, source, opts) {
+      media.push({ kind: 'image', target, source, opts });
+      return { message: { id: 'M-image' } };
+    }
+    async sendFile(target, source, opts) {
+      media.push({ kind: 'file', target, source, opts });
+      return { message: { id: 'M-file' } };
+    }
   }
   return {
-    sent,
+    sent, media,
     connectors: {
       QQBot: FakeQQBot,
       startQrConnect: () => () => {},
@@ -165,4 +174,31 @@ test('a failed SDK load is cleared, then the hoisted fallback loads through a fi
   assert.equal(typeof loaded.startQrConnect, 'function');
   assert.equal(typeof loaded.qrcode.toString, 'function');
   await remote.dispose();
+});
+
+test('locally generated files go to the bound owner through the Whale bot, images inline', async (t) => {
+  const { connectors, media } = fakeConnectors();
+  const { remote, dir } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+
+  const imagePath = path.join(dir, '截图.png');
+  await fs.writeFile(imagePath, Buffer.from([0x89, 0x50, 0x4e, 0x47]));
+  const filePath = path.join(dir, 'report.md');
+  await fs.writeFile(filePath, '# report');
+
+  const image = await remote.sendLocalFile(imagePath, '看一下');
+  const file = await remote.sendLocalFile(filePath);
+  assert.equal(media.length, 2);
+  assert.equal(media[0].kind, 'image');
+  assert.deepEqual(media[0].target, { scope: 'c2c', targetId: 'OWNER' });
+  assert.equal(media[0].opts.content, '看一下');
+  assert.equal(media[1].kind, 'file');
+  assert.deepEqual(media[1].target, { scope: 'c2c', targetId: 'OWNER' });
+  assert.equal(media[1].opts.fileName, 'report.md');
+  assert.equal(image.messageId, 'M-image');
+  assert.equal(file.messageId, 'M-file');
 });

@@ -21,6 +21,26 @@ export const inject = ['sessionController', 'webServer', 'llm', 'tools'];
 
 const API_PREFIX = '/whale/api/';
 
+const MAX_IMAGES = 4;
+const MAX_IMAGE_BYTES = 10 * 1024 * 1024;
+const MAX_SEND_BYTES = 100 * 1024 * 1024;
+const IMAGE_MEDIA = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', webp: 'image/webp', gif: 'image/gif',
+};
+const UPLOAD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.(png|jpe?g|webp|gif)$/i;
+
+function badRequest(message) {
+  const error = new Error(message);
+  error.status = 400;
+  return error;
+}
+
+/** Whether `file` resolves inside `root` (both absolute). */
+function isInside(file, root) {
+  const rel = path.relative(path.resolve(root), path.resolve(file));
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
 function taskPrompt(task) {
   return [
     '你在执行 Whale 派发的独立任务。这是属于这个任务自己的 DSH 会话。',
@@ -30,12 +50,18 @@ function taskPrompt(task) {
     '',
     `工作目录：${task.workdir}`,
     task.brief ? `\n执行简报（由 Whale 助手整理）：\n${task.brief}` : '',
-    task.acceptance?.length ? `\n验收要点：\n${task.acceptance.map((item) => `- ${item}`).join('\n')}` : '',
+    task.acceptance?.length ? `\n完成要点（只供你自查，不要逐条复述到回复里）：\n${task.acceptance.map((item) => `- ${item}`).join('\n')}` : '',
+    task.images?.length
+      ? `\n用户附带的图片已随本条消息作为图片附件提供，原文件保存在：\n${task.images.map((item) => `- ${item.path}`).join('\n')}`
+      : '',
     '',
     '执行约定：',
     '- 直接完成目标，不要只给计划。需要工具时使用工具，把工作放在上述工作目录及其允许访问的范围内。',
     '- 遇到权限或审批限制时不要绕过，暂停并说明需要什么；缺少关键信息或无法安全继续时，请停止并清楚报告阻塞点。',
-    '- 完成后给出简洁交付报告：完成了什么、交付物或修改文件的路径、实际运行过的检查及结果、仍存在的问题。',
+    '- 需要把生成的图片、截图或文件直接发给用户时，调用 whale_send_file（经 Whale 专用 QQ 机器人发送到本人）；不要使用其他 QQ/IM 发送工具。',
+    '- 完成后用 2–4 段自然语言直接汇报，像同事口头说明：做了什么、结果如何、文件或改动在哪（有就写完整路径）、有什么需要提醒的。',
+    '- 不要写标题层级、不要用表格、不要罗列长清单；只有用户明确要求详细报告、或多步骤交付确实需要清单时才展开。',
+    '- 确实需要用户决定、或还有一步可以顺手做时，最后问一句即可（例如“要不要我顺手把它发布成一个网址？”）；没有就不问。',
     '- 只汇报实际做过并核对过的结果；未验证的内容请明确标注。',
   ].join('\n');
 }
@@ -47,10 +73,12 @@ function followUpPrompt(task, followUp) {
     `原任务：${task.title}`,
     `工作目录：${task.workdir}`,
     followUp.brief ? `\nWhale 助手整理的补充要求：\n${followUp.brief}` : '',
+    followUp.images?.length ? '\n本次补充附带的图片已随这条消息提供。' : '',
     '\n本次新增要求：',
     followUp.text.trim(),
     '',
-    '请在已有结果的基础上完成本次要求，并给出更新后的简洁交付报告：完成了什么、修改或交付文件的路径、实际运行过的检查及结果、仍存在的问题。',
+    '如需把文件发给用户，用 whale_send_file（Whale 专用 QQ 机器人）。',
+    '请在已有结果的基础上完成本次要求，并用 2–4 段自然语言回复：改了什么、结果如何、文件路径、需要注意什么；不要标题、表格和长清单。',
   ].filter(Boolean).join('\n');
 }
 
@@ -97,7 +125,7 @@ function json(res, status, value) {
   res.end(JSON.stringify(value));
 }
 
-async function readJson(req) {
+async function readJson(req, maxBytes = 128 * 1024) {
   if (!String(req.headers['content-type'] ?? '').toLowerCase().startsWith('application/json')) {
     const error = new Error('Content-Type must be application/json');
     error.status = 415;
@@ -107,7 +135,7 @@ async function readJson(req) {
   let size = 0;
   for await (const chunk of req) {
     size += chunk.length;
-    if (size > 128 * 1024) {
+    if (size > maxBytes) {
       const error = new Error('Request body is too large');
       error.status = 413;
       throw error;
@@ -133,6 +161,52 @@ function samePath(a, b) {
 
 function createDriver(ctx) {
   const log = (...args) => ctx.logger?.warn?.(...args);
+
+  /** Prompt content for one task or follow-up, including its pasted images. */
+  async function promptContent(text, images) {
+    const content = [{ type: 'text', text }];
+    for (const image of images ?? []) {
+      const bytes = await fs.promises.readFile(image.path).catch(() => null);
+      if (!bytes || bytes.length > MAX_IMAGE_BYTES) continue;
+      content.push({
+        type: 'image',
+        mediaType: image.mediaType,
+        data: bytes.toString('base64'),
+        ...(image.name ? { name: image.name } : {}),
+      });
+    }
+    return content;
+  }
+
+  /** Deliver one prompt; fall back to a path list when the task model has no image input. */
+  async function sendPrompt({ sessionId, text, images }) {
+    const content = await promptContent(text, images);
+    const prompt = (id) => ctx.sessionController.prompt({
+      requestId: `whale-${id}`,
+      sessionId,
+      mode: 'queue',
+      content,
+    }, new AbortController().signal);
+    try {
+      await prompt(randomUUID());
+      return;
+    } catch (error) {
+      // Only the "model has no image input" rejection justifies a text retry;
+      // other failures must not risk a second prompt.
+      if (content.length === 1 || !/image/i.test(String(error?.message ?? error))) throw error;
+      log(`[whale] image prompt rejected for ${sessionId}: ${error?.message ?? error}`);
+    }
+    const paths = (images ?? []).map((image) => `- ${image.path}`).join('\n');
+    await ctx.sessionController.prompt({
+      requestId: `whale-${randomUUID()}`,
+      sessionId,
+      mode: 'queue',
+      content: [{
+        type: 'text',
+        text: `${text}\n\n注：执行模型不接受图片输入，附带的图片未随消息送达；原文件保存在：\n${paths}`,
+      }],
+    }, new AbortController().signal);
+  }
 
   async function ensureWorkspace(cwd) {
     const registry = ctx.get('workspaceRegistry');
@@ -189,14 +263,7 @@ function createDriver(ctx) {
         await agent.whenIdle();
         return { outcome: 'aborted' };
       }
-      const requestId = `whale-${randomUUID()}`;
-      const signal = new AbortController().signal;
-      await ctx.sessionController.prompt({
-        requestId,
-        sessionId,
-        mode: 'queue',
-        content: [{ type: 'text', text: taskPrompt(task) }],
-      }, signal);
+      await sendPrompt({ sessionId, text: taskPrompt(task), images: task.images });
 
       // Cancellation can land between session creation and prompt admission.
       // `cancel` on an idle Agent is a no-op, so inspect the flag again now
@@ -230,14 +297,7 @@ function createDriver(ctx) {
         await agent.whenIdle();
         return { outcome: 'aborted' };
       }
-      const requestId = `whale-${randomUUID()}`;
-      const signal = new AbortController().signal;
-      await ctx.sessionController.prompt({
-        requestId,
-        sessionId,
-        mode: 'queue',
-        content: [{ type: 'text', text: followUpPrompt(task, followUp) }],
-      }, signal);
+      await sendPrompt({ sessionId, text: followUpPrompt(task, followUp), images: followUp.images });
       if (hooks.isCancelled()) {
         try { ctx.sessionController.cancel({ sessionId }); } catch {}
         await agent.whenIdle();
@@ -281,14 +341,40 @@ function createApiHandler(ctx, core, runtime) {
         });
       }
       if (req.method !== 'POST') return json(res, 405, { error: '请求方法不受支持。' });
+      if (action === 'upload-image') {
+        // Pasted screenshots travel as base64 so the panel keeps a single JSON
+        // transport; the Host stores the bytes and later hands them to tasks.
+        const body = await readJson(req, 16 * 1024 * 1024);
+        const mediaType = String(body.mediaType ?? '');
+        if (!Object.values(IMAGE_MEDIA).includes(mediaType)) return json(res, 400, { error: '只支持 PNG、JPEG、WebP、GIF 图片。' });
+        const data = typeof body.data === 'string' ? body.data : '';
+        if (!data) return json(res, 400, { error: '图片数据为空。' });
+        const bytes = Buffer.from(data, 'base64');
+        if (!bytes.length) return json(res, 400, { error: '图片数据无效。' });
+        if (bytes.length > MAX_IMAGE_BYTES) return json(res, 400, { error: '单张图片不能超过 10 MB。' });
+        const ext = mediaType === 'image/jpeg' ? 'jpg' : mediaType.slice('image/'.length);
+        const id = `${randomUUID()}.${ext}`;
+        const dir = path.join(runtime.stateDir, 'uploads');
+        await fs.promises.mkdir(dir, { recursive: true });
+        await fs.promises.writeFile(path.join(dir, id), bytes, { mode: 0o600 });
+        return json(res, 200, {
+          id, mediaType, bytes: bytes.length,
+          name: String(body.name ?? '').trim().slice(0, 80) || `截图.${ext}`,
+        });
+      }
       const input = await readJson(req);
       let result;
       switch (action) {
-        case 'submit': result = await runtime.assistant.handleMessage({
-          text: typeof input.text === 'string' ? input.text : '',
-          workdir: typeof input.workdir === 'string' ? input.workdir : '',
-          source: 'web',
-        }); break;
+        case 'submit': {
+          const images = await resolveUploadedImages(runtime.stateDir, input.images);
+          result = await runtime.assistant.handleMessage({
+            text: typeof input.text === 'string' ? input.text : '',
+            workdir: typeof input.workdir === 'string' ? input.workdir : '',
+            source: 'web',
+            images,
+          });
+          break;
+        }
         case 'save-settings': {
           const catalog = await readCatalog(ctx);
           const patch = {};
@@ -362,6 +448,81 @@ async function readCatalog(ctx) {
   return { default: fallback, routableProviders: groups.map((group) => group.id), groups, failures: [] };
 }
 
+/** Resolve submitted image ids to stored uploads; the client only ever names its own uploads. */
+async function resolveUploadedImages(stateDir, list) {
+  const wanted = Array.isArray(list) ? list : [];
+  if (wanted.length > MAX_IMAGES) throw badRequest(`一次最多附带 ${MAX_IMAGES} 张图片。`);
+  const images = [];
+  for (const item of wanted) {
+    const id = String(item?.id ?? item ?? '').trim();
+    if (!UPLOAD_ID.test(id)) throw badRequest('图片引用无效，请重新粘贴图片。');
+    const file = path.join(stateDir, 'uploads', id);
+    const info = await fs.promises.stat(file).catch(() => null);
+    if (!info?.isFile()) throw badRequest('图片已失效，请重新粘贴。');
+    images.push({
+      id,
+      path: file,
+      mediaType: IMAGE_MEDIA[path.extname(id).slice(1).toLowerCase()],
+      name: String(item?.name ?? '').trim().slice(0, 80) || id,
+      bytes: info.size,
+    });
+  }
+  return images;
+}
+
+/**
+ * Host tool for delivering files through Whale's own bot. The profile-level
+ * qqbot connector is a different bot; tasks must not borrow it.
+ */
+function registerQQFileTool(ctx, qq, core, stateDir, defaultWorkspace) {
+  const tools = ctx.get('tools');
+  if (typeof tools?.register !== 'function') return;
+  ctx.effect(() => tools.register({
+    name: 'whale_send_file',
+    description: '把本机文件（图片、截图、文档等）通过 Whale 专用 QQ 机器人发送给已绑定的本人。需要把交付物直接发到用户 QQ 时使用，不需要用户提供 openid。',
+    parameters: {
+      type: 'object',
+      properties: {
+        file_path: { type: 'string', description: '要发送的文件的绝对路径。' },
+        caption: { type: 'string', description: '可选：随文件附带的简短说明。' },
+      },
+      required: ['file_path'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          fileName: { type: 'string' },
+          bytes: { type: 'integer' },
+          messageId: { type: 'string' },
+        },
+        required: ['fileName', 'bytes'],
+      },
+      render: (_args, value) => [{ type: 'text', text: `已通过 Whale QQ 机器人发送 ${value.fileName}（${value.bytes} 字节）` }],
+    },
+    async execute(args) {
+      const raw = typeof args.file_path === 'string' ? args.file_path.trim() : '';
+      if (!raw) throw new Error('缺少 file_path。');
+      const abs = path.resolve(raw);
+      const info = await fs.promises.stat(abs).catch(() => null);
+      if (!info?.isFile()) throw new Error(`文件不存在或不是普通文件：${abs}`);
+      if (info.size > MAX_SEND_BYTES) throw new Error('文件超过 100 MB，未发送。');
+      const roots = [
+        defaultWorkspace, stateDir,
+        ...Object.values(core.state.tasks).map((task) => task.workdir).filter(Boolean),
+      ];
+      if (!roots.some((root) => isInside(abs, root))) {
+        throw new Error(`只允许发送 Whale 默认工作区、任务工作目录或状态目录内的文件：${abs}`);
+      }
+      const caption = typeof args.caption === 'string' ? args.caption.trim().slice(0, 200) : '';
+      const sent = await qq.sendLocalFile(abs, caption);
+      return { ...sent, ...(sent.messageId ? { messageId: sent.messageId } : {}) };
+    },
+  }), 'whale: QQ file tool');
+}
+
 export function apply(ctx, config = {}) {
   const dshHome = process.env.DSH_HOME || path.join(os.homedir(), '.dsh');
   const stateDir = config.stateDir ? path.resolve(config.stateDir) : path.join(dshHome, 'whale');
@@ -394,7 +555,7 @@ export function apply(ctx, config = {}) {
     },
   });
   const runtime = {
-    assistant, advisor, qq,
+    assistant, advisor, qq, stateDir,
     settingsPayload: (settings, catalog) => ({
       advisorSupported: true,
       models: catalog.groups.flatMap((group) => group.models.map((item) => ({
@@ -415,6 +576,7 @@ export function apply(ctx, config = {}) {
   ctx.effect(() => () => { void qq.dispose(); }, 'whale: QQ lifecycle');
   void advisor.init().catch((error) => ctx.logger?.warn?.('[whale] advisor init failed:', error));
   void qq.load().catch((error) => ctx.logger?.warn?.('[whale] QQ init failed:', error));
+  registerQQFileTool(ctx, qq, core, stateDir, defaultWorkspace);
   ctx.effect(() => () => core.dispose(), 'whale: queue lifecycle');
   ctx.effect(
     () => ctx.webServer.register({

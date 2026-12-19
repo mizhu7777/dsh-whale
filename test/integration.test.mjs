@@ -1,0 +1,195 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { Readable } from 'node:stream';
+import test from 'node:test';
+import { apply } from '../index.js';
+
+const quiet = { info() {}, warn() {}, error() {} };
+
+/** Minimal Host context: records tool registrations and the HTTP handler. */
+function fakeHost({ prompts }) {
+  const disposers = [];
+  const record = { tools: [], handlers: [], events: [], prompts };
+  const agent = {
+    model: { select() {} },
+    async whenIdle() {},
+    session: {
+      snapshotEvents() {
+        return [
+          { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成检查' }] } } },
+          { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+        ];
+      },
+    },
+  };
+  const ctx = {
+    logger: quiet,
+    get(name) {
+      if (name === 'tools') {
+        return {
+          register(definition) {
+            record.tools.push(definition);
+            return () => { record.tools = record.tools.filter((item) => item !== definition); };
+          },
+        };
+      }
+      if (name === 'modelController') {
+        return {
+          async catalog() {
+            return {
+              default: { provider: 'p', model: 'm' },
+              routableProviders: ['p'],
+              groups: [{ id: 'p', name: 'P', models: [{ id: 'm', name: 'M' }] }],
+              failures: [],
+            };
+          },
+        };
+      }
+      if (name === 'workspaceRegistry') {
+        return {
+          list() { return []; },
+          async create(cwd) { return { id: 'ws-1', path: cwd }; },
+        };
+      }
+      return undefined;
+    },
+    on(event, handler) { record.events.push({ event, handler }); },
+    effect(fn) {
+      const result = fn();
+      if (typeof result === 'function') disposers.push(result);
+    },
+    sessionController: {
+      async create() { return { sessionId: 'session-1' }; },
+      async resolveAgent() { return { agent }; },
+      async prompt(request) { record.prompts.push(request); },
+      async rename() {},
+      cancel() {},
+    },
+    webServer: {
+      register(route) { record.handlers.push(route); return () => {}; },
+    },
+    llm: {
+      listProviders() { return []; },
+      async *stream() {
+        yield { type: 'text-delta', index: 0, text: JSON.stringify({ action: 'reply', message: '好的' }) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    },
+  };
+  return { ctx, record, dispose: () => { for (const dispose of disposers.reverse()) dispose(); } };
+}
+
+function request(method, url, body) {
+  const stream = body === undefined ? Readable.from([]) : Readable.from([Buffer.from(JSON.stringify(body))]);
+  stream.method = method;
+  stream.url = url;
+  stream.headers = body === undefined ? {} : { 'content-type': 'application/json' };
+  return stream;
+}
+
+function response() {
+  const res = {
+    headersSent: false,
+    status: 0,
+    body: '',
+    writeHead(status) { this.status = status; this.headersSent = true; },
+    end(body) { this.body = String(body ?? ''); },
+  };
+  return res;
+}
+
+async function waitFor(predicate, label = 'condition') {
+  const started = Date.now();
+  while (Date.now() - started < 3000) {
+    if (await predicate()) return;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error(`timed out waiting for ${label}`);
+}
+
+test('a pasted screenshot uploads, stores on disk, and reaches the dispatched session as an image part', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-integration-'));
+  const prompts = [];
+  const host = fakeHost({ prompts });
+  t.after(async () => {
+    host.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+
+  apply(host.ctx, { stateDir: path.join(root, 'state'), defaultWorkspace: path.join(root, 'work') });
+  const route = host.record.handlers[0];
+  assert.equal(route?.path, '/whale/api');
+  const peer = { principal: { kind: 'owner' } };
+
+  const bytes = Buffer.from('fake-png-bytes');
+  const upload = response();
+  await route.handler(request('POST', '/whale/api/upload-image', {
+    mediaType: 'image/png', name: 'shot.png', data: bytes.toString('base64'),
+  }), upload, peer);
+  assert.equal(upload.status, 200, upload.body);
+  const uploaded = JSON.parse(upload.body);
+  assert.match(uploaded.id, /^[0-9a-f-]{36}\.png$/);
+  assert.equal(uploaded.bytes, bytes.length);
+  const stored = await fs.readFile(path.join(root, 'state', 'uploads', uploaded.id));
+  assert.deepEqual(stored, bytes);
+
+  const reply = response();
+  await route.handler(request('POST', '/whale/api/submit', {
+    text: '看看这张截图的界面', images: [{ id: uploaded.id, name: 'shot.png' }],
+  }), reply, peer);
+  // The fake assistant answers with a reply, so this submission does not dispatch.
+  assert.equal(reply.status, 200, reply.body);
+
+  // A dispatch is what carries images into an execution session; drive that
+  // path through the assistant's own decision shape instead.
+  host.ctx.llm.stream = async function* stream() {
+    yield {
+      type: 'text-delta', index: 0,
+      text: JSON.stringify({ action: 'dispatch', title: '看截图', brief: '按截图修复', acceptance: ['正常'] }),
+    };
+    yield { type: 'finish', reason: { kind: 'stop' } };
+  };
+  const dispatched = response();
+  await route.handler(request('POST', '/whale/api/submit', {
+    text: '按这张截图修复界面', images: [{ id: uploaded.id, name: 'shot.png' }],
+  }), dispatched, peer);
+  assert.equal(dispatched.status, 200, dispatched.body);
+  await waitFor(() => prompts.length === 1, 'execution prompt');
+
+  const content = prompts[0].content;
+  assert.equal(content[0].type, 'text');
+  assert.match(content[0].text, /Whale 派发的独立任务/);
+  assert.match(content[0].text, /2–4 段自然语言/);
+  assert.match(content[0].text, /不要写标题层级、不要用表格、不要罗列长清单/);
+  assert.doesNotMatch(content[0].text, /交付报告/);
+  assert.equal(content[1].type, 'image');
+  assert.equal(content[1].mediaType, 'image/png');
+  assert.equal(content[1].data, bytes.toString('base64'));
+  assert.equal(content[1].name, 'shot.png');
+
+  const state = JSON.parse(await fs.readFile(path.join(root, 'state', 'state.json'), 'utf8'));
+  const tasks = Object.values(state.tasks);
+  const task = tasks.find((item) => item.title === '看截图');
+  assert.ok(task, 'dispatch created a task');
+  assert.equal(task.images[0].mediaType, 'image/png');
+  assert.equal(task.images[0].name, 'shot.png');
+});
+
+test('whale_send_file is registered and refuses files outside the Whale/task roots', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-integration-tool-'));
+  const host = fakeHost({ prompts: [] });
+  t.after(async () => {
+    host.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  apply(host.ctx, { stateDir: path.join(root, 'state'), defaultWorkspace: path.join(root, 'work') });
+  const tool = host.record.tools.find((item) => item.name === 'whale_send_file');
+  assert.ok(tool, 'whale_send_file registered');
+  assert.deepEqual(tool.parameters.required, ['file_path']);
+
+  const outside = path.join(root, 'outside.txt');
+  await fs.writeFile(outside, 'secret');
+  await assert.rejects(() => tool.execute({ file_path: outside }), /只允许发送/);
+});

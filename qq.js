@@ -13,6 +13,9 @@ function chunks(text, size = 1500) {
   return out.length ? out : [''];
 }
 
+/** Extensions the QQ SDK sends as an inline image instead of a generic file. */
+const IMAGE_EXTS = new Set(['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp']);
+
 export class QQRemote {
   constructor({ stateDir, onMessage, logger = console, connectors, pollMs = 2000 }) {
     this.stateDir = stateDir;
@@ -293,6 +296,25 @@ export class QQRemote {
     if (this.phase !== 'bound' || !this.ownerOpenid) return;
     try { await this.send({ scope: 'c2c', targetId: this.ownerOpenid }, text); }
     catch (error) { this.logger.warn?.('[whale] QQ result notification failed:', error?.message ?? error); }
+  }
+
+  /**
+   * Send one local file to the bound owner through the Whale bot — the same
+   * bot the owner chats with, never the profile-level qqbot connector.
+   */
+  async sendLocalFile(filePath, caption = '') {
+    const bot = this.bot;
+    if (!bot) throw new Error('QQ 机器人当前未连接');
+    if (this.phase !== 'bound' || !this.ownerOpenid) throw new Error('尚未绑定 Whale 专用 QQ 机器人');
+    const info = await fs.stat(filePath);
+    if (!info.isFile()) throw new Error('要发送的路径不是普通文件');
+    const target = { scope: 'c2c', targetId: this.ownerOpenid };
+    const name = path.basename(filePath);
+    const source = { localPath: filePath };
+    const result = IMAGE_EXTS.has(path.extname(name).toLowerCase())
+      ? await bot.sendImage(target, source, { content: caption })
+      : await bot.sendFile(target, source, { fileName: name, content: caption });
+    return { fileName: name, bytes: info.size, messageId: result?.message?.id ?? null };
   }
 
   async dispose() {
