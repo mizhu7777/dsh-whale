@@ -8,7 +8,7 @@
 import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
-import { ADVISOR_MODES, defaultAdvisor, normalizeAdvisor } from './settings.js';
+import { ADVISOR_MODES, defaultAdvisor, normalizeAdvisor, normalizeRoute } from './settings.js';
 
 const ADVISOR_SYSTEM = [
   '你是 Whale 的顾问（reviewer），只向主模型提供建议，不直接操作文件或执行命令。',
@@ -20,6 +20,10 @@ const ADVISOR_SYSTEM = [
 const ADVICE_MAX_CHARS = 2000;
 const CONSULT_TIMEOUT_MS = 5 * 60_000;
 const FINAL_REVIEW_TIMEOUT_MS = 90_000;
+// Advice is capped at 2000 characters, and Chinese runs close to one token per
+// character before reasoning is counted, so the ceiling must comfortably exceed
+// the advice cap instead of truncating a full-length review.
+const CONSULT_MAX_TOKENS = 8000;
 
 /** Advisor consultation failures the main model can act on, in the user's language. */
 function failureText(error, timeoutMs) {
@@ -96,6 +100,20 @@ export class Advisor {
     } catch (error) {
       if (error?.code !== 'ENOENT') this.logger.warn?.('[whale] advisor settings could not be read:', error?.message ?? error);
     }
+    // "Default on" is useless without a model: resolve the DSH default route
+    // once instead of silently skipping every review of a new conversation.
+    if (this.settings.defaults?.enabled === true && this.settings.defaults.mode !== 'off' && !this.settings.defaults.model) {
+      try {
+        const catalog = await this.getCatalog();
+        const route = normalizeRoute(catalog.default, catalog);
+        if (route) {
+          this.settings.defaults.model = route;
+          await this.persist();
+        }
+      } catch (error) {
+        this.logger.warn?.('[whale] advisor default model could not be resolved:', error?.message ?? error);
+      }
+    }
     this.registerTool();
     this.ctx.on('agent/pre-step', ({ agent, step, signal }, next) => this.beforeStep({ agent, step, signal }, next), { global: true });
     this.ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => { void this.finalReview(agent, turn, signal); }, { global: true });
@@ -139,6 +157,15 @@ export class Advisor {
         this.defaultConfig(),
         catalog,
       );
+      if (next.mode !== 'off' && !next.model) {
+        const fallback = normalizeRoute(catalog.default, catalog);
+        if (!fallback) {
+          const error = new Error('没有可用的顾问模型，请先在面板里选择一个。');
+          error.status = 400;
+          throw error;
+        }
+        next.model = fallback;
+      }
       this.settings.defaults = {
         enabled: patch.enabled === undefined ? this.getDefaults().enabled : Boolean(patch.enabled),
         mode: next.mode,
@@ -205,13 +232,19 @@ export class Advisor {
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
       system: ADVISOR_SYSTEM,
       messages: [{ role: 'user', content: [{ type: 'text', text: prompt }] }],
-      maxTokens: 1200,
+      maxTokens: CONSULT_MAX_TOKENS,
       signal: combined,
     })) {
         if (chunk.type === 'text-delta') reply += chunk.text;
         if (chunk.type === 'finish') {
           if (chunk.reason.kind === 'error' || chunk.reason.kind === 'aborted') {
             throw new Error(chunk.reason.failure?.message || `顾问请求${chunk.reason.kind === 'aborted' ? '被中止' : '失败'}`);
+          }
+          // Hitting the token ceiling is a truncated answer, not a failed call:
+          // keep whatever advice the advisor managed to write.
+          if (chunk.reason.kind === 'max-tokens') {
+            if (!reply.trim()) throw new Error(`顾问在 ${CONSULT_MAX_TOKENS} token 预算内没有给出答复`);
+            break;
           }
           if (chunk.reason.kind !== 'stop') throw new Error(`顾问响应未正常结束（${chunk.reason.kind}）`);
         }

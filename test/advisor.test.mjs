@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import fsp from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import test from 'node:test';
 import { Advisor, compactTranscript } from '../advisor.js';
 
@@ -168,4 +171,75 @@ test('an on-demand consultation failure returns actionable text and records the 
   assert.match(result.status, /顾问调用失败/);
   assert.equal(result.advice, '');
   assert.equal(advisor.get('s1').lastReview.outcome, 'failed');
+});
+
+const oneMessageSession = {
+  snapshotEvents: () => [{ type: 'user/message', data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }],
+};
+
+test('a review truncated by the token ceiling keeps the advice it wrote', async () => {
+  const ctx = {
+    on() {}, get() {}, effect(fn) { fn(); },
+    llm: {
+      async *stream() {
+        yield { type: 'text-delta', text: '建议：补跑测试。' };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      },
+    },
+  };
+  const advisor = new Advisor({ ctx, stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet });
+  const advice = await advisor.consult(oneMessageSession, { provider: 'p', model: 'm' }, '', undefined, [], 1000);
+  assert.equal(advice, '建议：补跑测试。');
+});
+
+test('a review that spends the whole budget before answering is reported as failed', async () => {
+  const ctx = {
+    on() {}, get() {}, effect(fn) { fn(); },
+    llm: {
+      async *stream() {
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      },
+    },
+  };
+  const advisor = new Advisor({ ctx, stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet });
+  await assert.rejects(
+    () => advisor.consult(oneMessageSession, { provider: 'p', model: 'm' }, '', undefined, [], 1000),
+    /没有给出答复/,
+  );
+});
+
+test('turning on new-conversation defaults resolves the DSH default advisor model', async () => {
+  const catalog = {
+    default: { provider: 'p', model: 'm' },
+    groups: [{ id: 'p', name: 'P', models: [{ id: 'm', name: 'M' }] }],
+  };
+  const advisor = new Advisor({ ctx: {}, stateDir: 'unused', getCatalog: async () => catalog, logger: quiet });
+  advisor.persist = async () => {};
+  const saved = await advisor.setDefaults({ enabled: true, mode: 'periodic', everySteps: 5, model: null });
+  assert.deepEqual(saved.model, { provider: 'p', model: 'm' });
+  const cfg = advisor.get('fresh-session');
+  assert.equal(cfg.mode, 'periodic');
+  assert.deepEqual(cfg.model, { provider: 'p', model: 'm' });
+});
+
+test('a stored default-on advisor settings without a model is repaired on load', async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'whale-advisor-'));
+  try {
+    await fsp.writeFile(path.join(dir, 'advisor.json'), JSON.stringify({
+      sessions: {},
+      defaults: { enabled: true, mode: 'periodic', everySteps: 5, model: null },
+    }));
+    const catalog = {
+      default: { provider: 'p', model: 'm' },
+      groups: [{ id: 'p', name: 'P', models: [{ id: 'm', name: 'M' }] }],
+    };
+    const advisor = new Advisor({
+      ctx: { on() {}, get() {}, effect(fn) { fn(); }, llm: {} },
+      stateDir: dir, getCatalog: async () => catalog, logger: quiet,
+    });
+    await advisor.init();
+    assert.deepEqual(advisor.getDefaults().model, { provider: 'p', model: 'm' });
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
 });

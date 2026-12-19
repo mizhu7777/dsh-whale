@@ -1,6 +1,6 @@
 {
   "name": "dsh-whale",
-  "version": "0.2.11",
+  "version": "0.2.12",
   "description": "Whale — AI task manager and advisor for DeepSeek Harness (DSH): dispatches tasks to independent DSH sessions, keeps a persistent task queue, supports QQ remote collaboration, and provides a per-session AI advisor for independent review.",
   "type": "module",
   "license": "MIT",
