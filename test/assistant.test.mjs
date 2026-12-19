@@ -417,3 +417,72 @@ test('a failed classification reports an actionable notice without leaking the i
   assert.doesNotMatch(result.message, /ECONNRESET/);
   assert.doesNotMatch(captured.prepared.warning, /ECONNRESET/);
 });
+
+test('a transient assistant failure is retried once before falling back', async () => {
+  let calls = 0;
+  const ctx = {
+    get() { return null; },
+    llm: {
+      async *stream() {
+        calls += 1;
+        if (calls === 1) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { message: 'ECONNRESET', code: 'ECONNRESET' } } };
+          return;
+        }
+        yield { type: 'text-delta', text: JSON.stringify({ action: 'reply', message: '好的' }) };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    },
+  };
+  const assistant = new WhaleAssistant({
+    ctx, core: fakeCore(), getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '你好' });
+  assert.equal(calls, 2);
+  assert.equal(result.action, 'reply');
+  assert.equal(result.message, '好的');
+});
+
+test('a valid JSON answer that hit the token ceiling is still used', async () => {
+  const ctx = {
+    get() { return null; },
+    llm: {
+      async *stream() {
+        yield { type: 'text-delta', text: JSON.stringify({ action: 'reply', message: '收到' }) };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      },
+    },
+  };
+  const assistant = new WhaleAssistant({
+    ctx, core: fakeCore(), getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '你好' });
+  assert.equal(result.action, 'reply');
+  assert.equal(result.message, '收到');
+});
+
+test('a truncated answer that is not valid JSON still falls back instead of acting on half a decision', async () => {
+  let captured;
+  const core = fakeCore();
+  core.state.tasks['T-2'] = { id: 'T-2', title: '原始需求', status: 'queued' };
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-2', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const ctx = {
+    get() { return null; },
+    llm: {
+      async *stream() {
+        yield { type: 'text-delta', text: '{"action":"reply","message":"半截' };
+        yield { type: 'finish', reason: { kind: 'max-tokens' } };
+      },
+    },
+  };
+  const assistant = new WhaleAssistant({
+    ctx, core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '原始需求' });
+  assert.equal(result.action, 'dispatch');
+  assert.equal(captured.text, '原始需求');
+  assert.match(captured.prepared.warning, /助手分类失败/);
+});

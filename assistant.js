@@ -108,7 +108,7 @@ export class WhaleAssistant {
       ...(route.reasoningEffort ? { reasoningEffort: route.reasoningEffort } : {}),
       system: SYSTEM,
       messages: [{ role: 'user', content }],
-      maxTokens: 1800,
+      maxTokens: 3000,
     })) {
       if (chunk.type === 'text-delta') { text += chunk.text; chunks.push(chunk.text); }
       else if (chunk.type === 'finish') {
@@ -120,10 +120,40 @@ export class WhaleAssistant {
     }
     if (firstError) throw firstError;
     if (!terminal) throw new Error('助手模型响应没有结束标记');
-    if (terminal.kind !== 'stop') throw new Error(`助手模型响应未正常结束（${terminal.kind}）`);
+    // A truncated answer still carries whatever text came through; the JSON
+    // parser below decides whether it is usable.
+    if (terminal.kind === 'max-tokens' && !text.trim()) throw new Error('助手模型没有返回内容');
+    if (terminal.kind !== 'stop' && terminal.kind !== 'max-tokens') {
+      throw new Error(`助手模型响应未正常结束（${terminal.kind}）`);
+    }
     const trimmed = text.trim();
     if (!trimmed) throw new Error('助手模型没有返回内容');
     return trimmed;
+  }
+
+  /**
+   * One decision with at most two attempts. A transient provider failure or a
+   * non-JSON answer costs the whole briefing otherwise: the retry drops the
+   * images (they still reach the execution session) and asks for bare JSON.
+   */
+  async classify(input, route, images) {
+    let lastError;
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const retry = attempt > 0;
+      if (retry && images.length) {
+        images = [];
+      }
+      const prompt = retry
+        ? `${input}\n\n注意：上一次回复不能被解析。请只输出一个 JSON 对象，不要解释、不要 markdown。`
+        : input;
+      try {
+        return this.parse(await this.complete(prompt, route, images));
+      } catch (error) {
+        lastError = error;
+        this.logger.warn?.(`[whale] assistant attempt ${attempt + 1} failed:`, error?.message ?? error);
+      }
+    }
+    throw lastError;
   }
 
   parse(raw) {
@@ -239,17 +269,7 @@ export class WhaleAssistant {
     let decision;
     let warning;
     try {
-      let raw;
-      try {
-        raw = await this.complete(input, route, images);
-      } catch (error) {
-        // An image the route cannot take must not cost the whole briefing:
-        // retry text-only and let the execution session receive the images.
-        if (!images.length) throw error;
-        this.logger.warn?.('[whale] assistant image call failed, retrying without images:', error?.message ?? error);
-        raw = await this.complete(input, route, []);
-      }
-      decision = this.parse(raw);
+      decision = await this.classify(input, route, images);
     } catch (error) {
       // The user only gets an actionable notice; the detail stays in the log.
       warning = '助手分类失败，已按原话直接派发。';
