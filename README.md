@@ -1,4 +1,4 @@
-﻿# Whale
+# Whale
 
 **Whale — DSH 的 AI 任务管家与智能顾问。**<br>
 **Whale — AI Task Manager & Advisor for DSH.**
