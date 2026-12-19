@@ -374,6 +374,7 @@ export class QQRemote {
         '/continue T-3 补充要求 —— 不经过助手，直接把要求并入已有事项并复用原会话',
         '/tail T-3 查看任务最近进展',
         '/cancel T-3 取消任务；/retry T-3 重新排队',
+        '任务请求权限时：/allow 编号 或 /deny 编号；问你问题时：/answer 编号 选项号',
         '/pause 暂停队列；/resume 继续队列',
         '/status 查看未结束事项',
         '/help 查看本说明',
@@ -403,6 +404,24 @@ export class QQRemote {
     }
     if (/^\/(cancel|stop|retry|tail)\b/i.test(text)) {
       await this.send(target, '用法：/cancel T-3、/retry T-3、/tail T-3。用 /tasks 查看编号。');
+      return;
+    }
+    const approval = /^\/(allow|deny)\s+([0-9A-F]{4,10})$/i.exec(text);
+    if (approval) {
+      const result = await this.onMessage({
+        action: 'approval', id: approval[2].toUpperCase(), allow: approval[1].toLowerCase() === 'allow',
+      });
+      await this.send(target, result?.message ?? '已处理。');
+      return;
+    }
+    const answer = /^\/answer\s+([0-9A-F]{4,10})\s+([\s\S]+)$/i.exec(text);
+    if (answer) {
+      const result = await this.onMessage({ action: 'answer', id: answer[1].toUpperCase(), text: answer[2].trim() });
+      await this.send(target, result?.message ?? '已提交回答。');
+      return;
+    }
+    if (/^\/(allow|deny|answer)\b/i.test(text)) {
+      await this.send(target, '用法：/allow 编号、/deny 编号、/answer 编号 选项号。');
       return;
     }
     if (text === '/status' || text === '进度') {

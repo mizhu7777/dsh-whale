@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { apply, createQQMessageHandler } from '../index.js';
+import { apply, createQQMessageHandler, registerQQInteractionBridge } from '../index.js';
 
 const quiet = { info() {}, warn() {}, error() {} };
 
@@ -288,4 +288,65 @@ test('QQ command handler lists tasks and continues the named task without the as
   assert.equal(calls[0][2], '再加一个字段');
   assert.ok(calls.some((item) => item[0] === 'feed' && item[3] === 'accepted'));
   assert.ok(calls.some((item) => item[0] === 'save'));
+});
+
+test('QQ approval bridge asks the owner and returns the decision', async () => {
+  const host = fakeHost({ prompts: [] });
+  const core = { state: { tasks: {
+    'T-1': { id: 'T-1', title: '写文件', sessionId: 's1', status: 'running' },
+  } } };
+  const notified = [];
+  const qq = { phase: 'bound', async notify(text) { notified.push(text); } };
+  const bridge = registerQQInteractionBridge(host.ctx, core, qq);
+  const handler = host.record.events.find((entry) => entry.event === 'tools/pre-execute').handler;
+
+  let resolved;
+  const pending = handler(
+    { agent: { id: 's1' }, name: 'write' },
+    async () => ({ kind: 'ask', reason: '写工作区外文件' }),
+  ).then((value) => { resolved = value; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const id = /\/allow ([0-9A-F]+)/.exec(notified[0])[1];
+  assert.match(notified[0], /任务 T-1「写文件」请求权限：write/);
+  assert.equal(bridge.respondApproval(id, true), true);
+  await pending;
+  assert.deepEqual(resolved, { kind: 'allow' });
+
+  let denied;
+  const pendingDeny = handler(
+    { agent: { id: 's1' }, name: 'write' },
+    async () => ({ kind: 'ask', reason: '再次请求' }),
+  ).then((value) => { denied = value; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const denyId = /\/allow ([0-9A-F]+)/.exec(notified[1])[1];
+  bridge.respondApproval(denyId, false);
+  await pendingDeny;
+  assert.equal(denied.kind, 'deny');
+  assert.match(denied.reason, /QQ/);
+});
+
+test('QQ question bridge forwards a single-choice answer', async () => {
+  const host = fakeHost({ prompts: [] });
+  const core = { state: { tasks: {
+    'T-2': { id: 'T-2', title: '选方案', sessionId: 's2', status: 'running' },
+  } } };
+  const notified = [];
+  const qq = { phase: 'bound', async notify(text) { notified.push(text); } };
+  const bridge = registerQQInteractionBridge(host.ctx, core, qq);
+  const handler = host.record.events.find((entry) => entry.event === 'user-questions/request').handler;
+  const request = {
+    agent: { id: 's2' },
+    questions: [{
+      id: 'q1', question: '用哪个方案？',
+      options: [{ label: '方案 A' }, { label: '方案 B' }],
+    }],
+  };
+  let resolved;
+  const pending = handler(request, async () => ({ answers: [] })).then((value) => { resolved = value; });
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  const id = /\/answer ([0-9A-F]+)/.exec(notified[0])[1];
+  assert.match(notified[0], /1\. 方案 A/);
+  assert.equal(bridge.respondAnswer(id, '2'), true);
+  await pending;
+  assert.deepEqual(resolved, { answers: [{ id: 'q1', selected: ['方案 B'] }] });
 });

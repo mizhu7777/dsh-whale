@@ -315,3 +315,24 @@ test('QQ task commands dispatch pause, cancel, retry, and tail actions', async (
   assert.equal(calls[2].taskId, 'T-3');
   assert.match(sent.at(-1).text, /ok:tail/);
 });
+
+test('QQ routes allow/deny and answer commands to the interaction bridge', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return { message: `ok:${msg.action}` };
+  });
+  const inputs = ['/allow AB12', '/deny AB12', '/answer AB12 2'];
+  for (const [index, text] of inputs.entries()) {
+    await remote.handleInbound({}, {
+      messageId: `interact-${index}`, senderId: 'OWNER', content: text,
+      replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    });
+  }
+  assert.deepEqual(calls.map((item) => item.action), ['approval', 'approval', 'answer']);
+  assert.deepEqual(calls[0], { action: 'approval', id: 'AB12', allow: true });
+  assert.deepEqual(calls[1], { action: 'approval', id: 'AB12', allow: false });
+  assert.deepEqual(calls[2], { action: 'answer', id: 'AB12', text: '2' });
+  assert.match(sent.at(-1).text, /ok:answer/);
+});

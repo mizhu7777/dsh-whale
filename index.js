@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, randomBytes } from 'node:crypto';
 import { WhaleCore } from './core.js';
 import { WhaleAssistant } from './assistant.js';
 import { Advisor } from './advisor.js';
@@ -652,6 +652,8 @@ async function readTaskTail(ctx, task, limit = 5) {
 /** QQ actions: status/list/continue/pause/resume/cancel/retry/tail are deterministic. */
 export function createQQMessageHandler(core, assistant, options = {}) {
   const readTail = options.readTail ?? (async () => { throw new Error('历史会话读取不可用。'); });
+  const respondApproval = options.respondApproval;
+  const respondAnswer = options.respondAnswer;
   const taskOf = (id) => core.state.tasks[String(id ?? '').trim()];
   return async (message) => {
     if (message.action === 'status') {
@@ -702,7 +704,92 @@ export function createQQMessageHandler(core, assistant, options = {}) {
         return { message: `${task.id} 操作失败：${error?.message ?? error}` };
       }
     }
+    if (message.action === 'approval') {
+      if (typeof respondApproval !== 'function') return { message: '当前没有待处理的权限请求。' };
+      const handled = respondApproval(String(message.id ?? ''), Boolean(message.allow));
+      return { message: handled ? (message.allow ? '已允许该操作。' : '已拒绝该操作。') : '这个权限请求已失效或不存在。' };
+    }
+    if (message.action === 'answer') {
+      if (typeof respondAnswer !== 'function') return { message: '当前没有待回答的问题。' };
+      const handled = respondAnswer(String(message.id ?? ''), String(message.text ?? '').trim());
+      return { message: handled ? '已提交回答。' : '这个问题已失效或不存在。' };
+    }
     return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
+  };
+}
+
+/** Pending QQ approvals/questions that a task is waiting on. */
+function createQQInteractionBridge() {
+  const pending = new Map();
+  const waitFor = (id, timeoutMs) => new Promise((resolve) => {
+    const timer = setTimeout(() => {
+      pending.delete(id);
+      resolve(undefined);
+    }, timeoutMs);
+    timer.unref?.();
+    pending.set(id, {
+      resolve: (value) => { clearTimeout(timer); pending.delete(id); resolve(value); },
+    });
+  });
+  const respond = (id, value) => {
+    const entry = pending.get(id);
+    if (!entry) return false;
+    entry.resolve(value);
+    return true;
+  };
+  return { waitFor, respond, size: () => pending.size };
+}
+
+/**
+ * Route Whale-task permission asks and single-choice questions to the bound
+ * QQ owner. A timeout, a complex question, or a non-Whale session falls back to
+ * the native DSH answerer, so nothing is silently denied.
+ */
+export function registerQQInteractionBridge(ctx, core, qq) {
+  const bridge = createQQInteractionBridge();
+  const taskFor = (agentId) => Object.values(core.state.tasks)
+    .find((task) => task.sessionId === agentId && (task.status === 'running' || task.status === 'starting'));
+  const bound = () => qq?.phase === 'bound';
+
+  ctx.on('tools/pre-execute', async (exec, next) => {
+    const decision = await next();
+    if (decision?.kind !== 'ask' || !bound()) return decision;
+    const task = taskFor(exec?.agent?.id);
+    if (!task) return decision;
+    const id = randomBytes(3).toString('hex').toUpperCase();
+    const reason = decision.reason ? `（${String(decision.reason).slice(0, 200)}）` : '';
+    await qq.notify(`任务 ${task.id}「${task.title}」请求权限：${exec.name || '工具'}${reason}。回复 /allow ${id} 或 /deny ${id}；3 分钟未回复交给 DSH 原生审批。`).catch(() => {});
+    const answer = await bridge.waitFor(id, 3 * 60_000);
+    if (answer === 'allow') return { kind: 'allow' };
+    if (answer === 'deny') return { kind: 'deny', reason: '用户在 QQ 上拒绝' };
+    return decision;
+  }, { global: true });
+
+  ctx.on('user-questions/request', async (request, next) => {
+    const questions = Array.isArray(request?.questions) ? request.questions : [];
+    const question = questions.length === 1 ? questions[0] : undefined;
+    if (!question || !bound()) return next();
+    const task = taskFor(request?.agent?.id);
+    if (!task) return next();
+    const options = Array.isArray(question.options) ? question.options : [];
+    if (question.multiSelect === true || options.length === 0) {
+      await qq.notify(`任务 ${task.id}「${task.title}」需要你回答一个问题，请在 DSH 的原生会话里处理。`).catch(() => {});
+      return next();
+    }
+    const id = randomBytes(3).toString('hex').toUpperCase();
+    const lines = options.map((option, index) => `${index + 1}. ${option.label}`).join('\n');
+    await qq.notify(`任务 ${task.id}「${task.title}」在等你回答：\n${String(question.question).slice(0, 500)}\n${lines}\n回复 /answer ${id} 1-${options.length} 选择；3 分钟未回复交给 DSH。`).catch(() => {});
+    const reply = await bridge.waitFor(id, 3 * 60_000);
+    if (reply === undefined) return next();
+    const picked = Number.parseInt(reply, 10);
+    const label = Number.isInteger(picked) && picked >= 1 && picked <= options.length ? options[picked - 1].label : reply;
+    return { answers: [{ id: question.id, selected: [label] }] };
+  }, { global: true });
+
+  return {
+    respondApproval: (id, allow) => bridge.respond(id, allow ? 'allow' : 'deny'),
+    respondAnswer: (id, text) => bridge.respond(id, text),
+    pendingCount: () => bridge.size(),
   };
 }
 
@@ -787,8 +874,13 @@ export function apply(ctx, config = {}) {
   const qq = new QQRemote({
     stateDir,
     logger: ctx.logger ?? console,
-    onMessage: createQQMessageHandler(core, assistant, { readTail: (task) => readTaskTail(ctx, task) }),
+    onMessage: async (message) => createQQMessageHandler(core, assistant, {
+      readTail: (task) => readTaskTail(ctx, task),
+      respondApproval: (id, allow) => interactions.respondApproval(id, allow),
+      respondAnswer: (id, text) => interactions.respondAnswer(id, text),
+    })(message),
   });
+  const interactions = registerQQInteractionBridge(ctx, core, qq);
   const runtime = {
     assistant, advisor, qq, stateDir,
     settingsPayload: (settings, catalog) => ({
