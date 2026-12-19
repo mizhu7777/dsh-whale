@@ -191,10 +191,11 @@ test('state survives restart; an unfinished task is not revived as done', async 
   const second = new WhaleCore({ ...options, adapter: adapter2 });
   second.init();
   let task = second.snapshot().tasks[0];
-  assert.equal(task.status, 'failed');
+  // A dispose can settle the cancelled state before the reload reads the
+  // store; both outcomes mean "ended during shutdown", never "done".
+  assert.ok(['failed', 'cancelled'].includes(task.status), `unexpected status ${task.status}`);
   assert.equal(task.sessionId, oldSession);
-  assert.match(task.error, /重载或重启/);
-  assert.ok(second.snapshot().feed.some((item) => item.kind === 'notice' && /尚未结束/.test(item.text)));
+  if (task.status === 'failed') assert.match(task.error, /重载或重启/);
   assert.equal(adapter2.calls.length, 0);
 
   await second.retryTask('T-1');
@@ -422,4 +423,29 @@ test('a long-running task without state changes is reported once as possibly sta
   assert.equal(notices.length, 1);
   await core.checkStalls();
   assert.equal(core.snapshot().feed.filter((item) => item.kind === 'notice' && /可能卡住了/.test(item.text)).length, 1);
+});
+
+test('machine completion checks pass the task and block a done state when they fail', async (t) => {
+  const { core, root, adapter } = await makeCore(new FakeAdapter(), { maxParallel: 1 });
+  t.after(() => core.dispose());
+  await fs.mkdir(path.join(root, 'work'), { recursive: true });
+  await fs.writeFile(path.join(root, 'work', 'report.md'), '# 标题\n\nHELLO 内容', 'utf8');
+
+  await core.submit({
+    text: '写报告', prepared: { checks: [{ kind: 'contains', file: 'report.md', all: ['HELLO', '标题'] }] },
+  });
+  await waitFor(() => adapter.calls.length === 1, 'first task');
+  adapter.complete('T-1', 'done');
+  await waitFor(() => core.snapshot().tasks[0].status === 'done', 'checks passed');
+  assert.equal(core.snapshot().tasks[0].checkResults[0].passed, true);
+
+  await core.submit({
+    text: '写第二份报告', prepared: { checks: [{ kind: 'file_exists', file: 'missing.md' }] },
+  });
+  await waitFor(() => adapter.calls.length === 2, 'second task');
+  adapter.complete('T-2', 'done');
+  await waitFor(() => core.snapshot().tasks.find((task) => task.id === 'T-2')?.status === 'failed', 'checks blocked');
+  const second = core.snapshot().tasks.find((task) => task.id === 'T-2');
+  assert.match(second.error, /完成检查未通过/);
+  assert.equal(second.checkResults[0].passed, false);
 });

@@ -9,7 +9,7 @@ const SYSTEM = [
   '你是 Whale，一位中文 AI 任务管家。你只接收用户一条消息并做决策，不能直接调用工具。',
   '返回严格 JSON（不要 markdown 代码块、不要额外说明），格式只能是以下之一：',
   '1. 续做已有事项：{"action":"continue","taskId":"已有事项的 id","brief":"可选：给执行会话的补充简报"}',
-  '2. 新建并派发独立任务：{"action":"dispatch","title":"简短标题","brief":"自包含的执行要求","acceptance":["可检查的验收点"],"workdir":"可选项目目录"}',
+  '2. 新建并派发独立任务：{"action":"dispatch","title":"简短标题","brief":"自包含的执行要求","acceptance":["可检查的验收点"],"checks":[{"kind":"file_exists","file":"相对工作目录的文件"}],"workdir":"可选项目目录"}',
   '3. 简单问答/澄清/无需执行：{"action":"reply","message":"简洁有用的回复"}',
   '规则：',
   '- 先对照提供的“已有事项”（编号、状态、原始需求和最近结果，含工作目录 dir）与“已有 DSH 工作区”。如果本次消息是在补充、纠正、返工、追问同一项工作，或要求继续同一交付物、同一个项目/仓库里以前做过的事，必须用 continue 指向原事项的 taskId，不要新建任务。即使原事项已完成或已自动通过，也继续用它。',
@@ -22,6 +22,7 @@ const SYSTEM = [
   '- 对需要实际工作（研究、写文件、改代码、整理、检查、交付）的请求使用 dispatch；简单问候、只问概念或缺少关键项目的纯澄清才用 reply。',
   '- 一条用户消息最多派发一个任务；不要虚构未提供的资料、路径或结果。',
   '- dispatch 的 brief 要自包含、说明目标与交付，不承诺由你亲自完成；acceptance 给 1–4 条具体验收点。',
+  '- checks 是可选的机器检查，只在交付物能确定时写：kind 用 file_exists / contains / not_contains / heading，file 是相对任务工作目录的路径；contains/heading 用 all 列必含文本，not_contains 用 any 列禁止文本；最多 6 条；不确定就不要写。',
   '- dispatch 的 workdir：用户明确指定了目录就照填；用户提到一个在「已有 DSH 工作区」或「已有事项」里出现过的项目/仓库时，填该项目的绝对路径；不确定就省略或先问，不要编造路径。',
   '- continue 的 brief 可省略；原执行会话保留之前的对话上下文。',
   '- 不要声称已经完成执行；执行由 Whale 队列安排。',
@@ -33,6 +34,22 @@ function imageMarker(images) {
   if (!images.length) return '';
   const names = images.map((item) => item.name || '图片').join('、');
   return `\n\n[附带图片 ${images.length} 张：${names}]`;
+}
+
+const CHECK_KINDS = new Set(['file_exists', 'contains', 'not_contains', 'heading']);
+
+/** Normalize the optional machine-check list an assistant may attach to a dispatch. */
+function normalizeChecks(raw) {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .filter((check) => check && CHECK_KINDS.has(check.kind) && typeof check.file === 'string' && check.file.trim())
+    .slice(0, 6)
+    .map((check) => ({
+      kind: check.kind,
+      file: check.file.trim().slice(0, 300),
+      ...(Array.isArray(check.all) ? { all: check.all.filter((x) => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 200)) } : {}),
+      ...(Array.isArray(check.any) ? { any: check.any.filter((x) => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 200)) } : {}),
+    }));
 }
 
 export class WhaleAssistant {
@@ -114,6 +131,7 @@ export class WhaleAssistant {
       acceptance: Array.isArray(parsed.acceptance)
         ? parsed.acceptance.filter((x) => typeof x === 'string').slice(0, 4).map((x) => x.slice(0, 500))
         : [],
+      checks: normalizeChecks(parsed.checks),
       ...(typeof parsed.workdir === 'string' && parsed.workdir.trim() ? { workdir: parsed.workdir.trim().slice(0, 500) } : {}),
     };
   }
@@ -240,6 +258,7 @@ export class WhaleAssistant {
         ...(decision.title ? { title: decision.title } : {}),
         ...(decision.brief ? { brief: decision.brief } : {}),
         ...(decision.acceptance?.length ? { acceptance: decision.acceptance } : {}),
+        ...(decision.checks?.length ? { checks: decision.checks } : {}),
         ...(warning ? { warning } : {}),
       },
     });

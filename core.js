@@ -27,11 +27,69 @@ function promptKey(text, images) {
 const DUPLICATE_WINDOW_MS = 10 * 60 * 1000;
 const STALL_AFTER_MS = 30 * 60 * 1000;
 const TRANSIENT_RETRY_DELAY_MS = 30 * 1000;
+const CHECK_READ_MAX_BYTES = 2 * 1024 * 1024;
+const CHECK_KINDS = new Set(['file_exists', 'contains', 'not_contains', 'heading']);
 
 /** Errors worth one automatic retry; quota and request errors are not. */
 function isTransientFailure(error) {
   const text = `${error?.message ?? error}`;
   return /429|rate.?limit|too many requests|timed?\s?out|ETIMEDOUT|ECONNRESET|ECONNREFUSED|EAI_AGAIN|fetch failed|socket hang up|network|Token Plan/i.test(text);
+}
+
+/** Resolve a check target only inside the task working directory. */
+function checkPath(workdir, file) {
+  const target = path.resolve(workdir, String(file ?? ''));
+  const rel = path.relative(workdir, target);
+  if (!rel || rel.startsWith('..') || path.isAbsolute(rel)) return undefined;
+  return target;
+}
+
+/**
+ * Machine-runnable completion checks (Bunny's done-checks equivalent). They are
+ * deliberately small and local: existence, required/forbidden text, headings.
+ */
+async function runDoneChecks(workdir, checks) {
+  const results = [];
+  for (const check of checks ?? []) {
+    const target = checkPath(workdir, check.file);
+    const result = { check, passed: false, detail: '' };
+    try {
+      if (!target) throw new Error('路径不在任务工作目录内');
+      if (check.kind === 'file_exists') {
+        const info = await fsp.stat(target);
+        result.passed = info.isFile();
+        if (!result.passed) result.detail = '不是文件';
+      } else {
+        const info = await fsp.stat(target);
+        if (!info.isFile()) throw new Error('不是文件');
+        if (info.size > CHECK_READ_MAX_BYTES) throw new Error('文件超过 2 MB，跳过文本检查');
+        const text = await fsp.readFile(target, 'utf8');
+        if (check.kind === 'contains') {
+          const missing = (check.all ?? []).filter((needle) => !text.includes(needle));
+          result.passed = missing.length === 0;
+          if (!result.passed) result.detail = `缺少文本：${missing.join('、')}`;
+        } else if (check.kind === 'not_contains') {
+          const found = (check.any ?? []).filter((needle) => text.includes(needle));
+          result.passed = found.length === 0;
+          if (!result.passed) result.detail = `出现了不应出现的内容：${found.join('、')}`;
+        } else if (check.kind === 'heading') {
+          const headings = text.split(/\r?\n/)
+            .map((line) => /^#{1,6}\s+(.+?)\s*$/.exec(line)?.[1]?.trim())
+            .filter(Boolean);
+          const missing = (check.all ?? []).filter((needle) => !headings.some((heading) => heading.includes(needle)));
+          result.passed = missing.length === 0;
+          if (!result.passed) result.detail = `缺少标题：${missing.join('、')}`;
+        } else {
+          throw new Error('未知检查类型');
+        }
+      }
+    } catch (error) {
+      result.passed = false;
+      result.detail = String(error?.message ?? error).slice(0, 200);
+    }
+    results.push(result);
+  }
+  return results;
 }
 
 /** Human-readable marker appended to a feed item that carried pasted images. */
@@ -303,6 +361,17 @@ export class WhaleCore {
     if (Array.isArray(prepared?.acceptance)) {
       task.acceptance = prepared.acceptance.filter((x) => typeof x === 'string').slice(0, 6).map((x) => x.slice(0, 500));
     }
+    if (Array.isArray(prepared?.checks) && prepared.checks.length) {
+      task.checks = prepared.checks
+        .filter((check) => check && CHECK_KINDS.has(check.kind) && typeof check.file === 'string' && check.file.trim())
+        .slice(0, 6)
+        .map((check) => ({
+          kind: check.kind,
+          file: check.file.trim().slice(0, 300),
+          ...(Array.isArray(check.all) ? { all: check.all.filter((x) => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 200)) } : {}),
+          ...(Array.isArray(check.any) ? { any: check.any.filter((x) => typeof x === 'string').slice(0, 10).map((x) => x.slice(0, 200)) } : {}),
+        }));
+    }
     if (Array.isArray(images) && images.length) task.images = structuredClone(images);
     this.state.tasks[id] = task;
     const queued = Object.values(this.state.tasks).filter((item) => item.status === 'queued');
@@ -420,6 +489,15 @@ export class WhaleCore {
         // visible instead of claiming it was stopped.
         const summary = String(result.summary ?? '').trim().slice(0, MAX_SUMMARY);
         if (!summary) throw new Error('执行会话已结束，但没有返回可阅读的结果。');
+        if (task.checks?.length) {
+          task.checkResults = await runDoneChecks(task.workdir, task.checks);
+          const failed = task.checkResults.filter((item) => !item.passed);
+          if (failed.length) {
+            task.summary = summary;
+            const detail = failed.map((item) => `${item.check.file}（${item.check.kind}）${item.detail || '未通过'}`).join('；');
+            throw new Error(`完成检查未通过：${detail}`);
+          }
+        }
         const lateCancel = task.cancelRequested === true;
         task.status = 'done';
         task.summary = summary;
@@ -551,6 +629,7 @@ export class WhaleCore {
     delete task.stallNotifiedAt;
     delete task.availableAt;
     delete task.autoRetryCount;
+    delete task.checkResults;
     this.appendFeed('user', prompt + imagesSuffix(images), task.id, 'followup');
     await this.save();
     void this.pump();
@@ -615,6 +694,7 @@ export class WhaleCore {
     delete task.stallNotifiedAt;
     delete task.availableAt;
     delete task.autoRetryCount;
+    delete task.checkResults;
     task.updatedAt = at;
     this.appendFeed('whale', `已重新排队：${task.title}`, task.id, 'notice');
     await this.save();

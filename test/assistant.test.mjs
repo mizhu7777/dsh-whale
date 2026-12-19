@@ -243,3 +243,30 @@ test('an image-only message is accepted and dispatched with the image', async ()
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('dispatch machine checks are parsed and forwarded to the task', async () => {
+  let captured;
+  const core = fakeCore();
+  core.state.tasks['T-1'] = { id: 'T-1', title: '写报告', status: 'queued' };
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const assistant = new WhaleAssistant({
+    ctx: fakeContext(JSON.stringify({
+      action: 'dispatch', title: '写报告', brief: '输出 report.md',
+      acceptance: ['包含小结'],
+      checks: [
+        { kind: 'file_exists', file: 'report.md' },
+        { kind: 'contains', file: 'report.md', all: ['小结'] },
+        { kind: 'bogus', file: 'x' },
+      ],
+    })),
+    core, getCatalog: async () => catalog, logger: { warn() {} },
+  });
+  const result = await assistant.handleMessage({ text: '写一份报告到 report.md' });
+  assert.equal(result.action, 'dispatch');
+  assert.equal(captured.prepared.checks.length, 2);
+  assert.deepEqual(captured.prepared.checks[0], { kind: 'file_exists', file: 'report.md' });
+  assert.deepEqual(captured.prepared.checks[1].all, ['小结']);
+});
