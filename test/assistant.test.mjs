@@ -177,6 +177,40 @@ test('pasted images reach the assistant model and the dispatched task', async ()
   }
 });
 
+test('the assistant sees task directories and registered DSH workspaces to resolve project references', async () => {
+  const requests = [];
+  let captured;
+  const core = fakeCore();
+  core.state.tasks = {
+    'T-3': {
+      id: 'T-3', title: '改接口', status: 'done', prompt: '改接口', summary: '改好了',
+      workdir: 'D:\\work\\alpha', createdAt: 1700000000000, updatedAt: 1700000005000,
+    },
+  };
+  core.submit = async (input) => {
+    captured = input;
+    return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+  };
+  const assistant = new WhaleAssistant({
+    ctx: fakeContext(JSON.stringify({
+      action: 'dispatch', title: '继续 alpha',
+      brief: '继续 alpha 项目的接口修改', acceptance: [],
+      workdir: 'D:/work/alpha',
+    }), requests),
+    core, getCatalog: async () => catalog, logger: { warn() {} },
+    getWorkspaces: async () => [{ title: 'alpha', path: 'D:/work/alpha' }, { title: 'beta', path: 'D:/work/beta' }],
+  });
+
+  const result = await assistant.handleMessage({ text: '接着 alpha 那个项目继续改接口' });
+  const prompt = requests[0].messages[0].content[0].text;
+  assert.match(prompt, /已有 DSH 工作区/);
+  assert.match(prompt, /"title":"alpha"/);
+  assert.match(prompt, /"dir":"D:\\\\work\\\\alpha"/);
+  assert.match(prompt, /"updatedAt":"2023-11-14T/);
+  assert.equal(result.action, 'dispatch');
+  assert.equal(captured.workdir, 'D:/work/alpha');
+});
+
 test('an image-only message is accepted and dispatched with the image', async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-assistant-image-only-'));
   try {

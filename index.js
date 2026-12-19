@@ -59,6 +59,7 @@ function taskPrompt(task) {
     '- 直接完成目标，不要只给计划。需要工具时使用工具，把工作放在上述工作目录及其允许访问的范围内。',
     '- 遇到权限或审批限制时不要绕过，暂停并说明需要什么；缺少关键信息或无法安全继续时，请停止并清楚报告阻塞点。',
     '- 需要把生成的图片、截图或文件直接发给用户时，调用 whale_send_file（经 Whale 专用 QQ 机器人发送到本人）；不要使用其他 QQ/IM 发送工具。',
+    '- 需要参考这个工作目录里以前的 DSH 会话记录（例如用户说“接着之前那个项目”）时，可以用 whale_history（只读：list / search / read）；它只能读当前工作目录的会话。',
     '- 完成后用 2–4 段自然语言直接汇报，像同事口头说明：做了什么、结果如何、文件或改动在哪（有就写完整路径）、有什么需要提醒的。',
     '- 不要写标题层级、不要用表格、不要罗列长清单；只有用户明确要求详细报告、或多步骤交付确实需要清单时才展开。',
     '- 确实需要用户决定、或还有一步可以顺手做时，最后问一句即可（例如“要不要我顺手把它发布成一个网址？”）；没有就不问。',
@@ -448,6 +449,21 @@ async function readCatalog(ctx) {
   return { default: fallback, routableProviders: groups.map((group) => group.id), groups, failures: [] };
 }
 
+/** DSH workspaces the user registered, used by the assistant to recognise project names. */
+function listWorkspaces(ctx) {
+  const registry = ctx.get('workspaceRegistry');
+  if (typeof registry?.list !== 'function') return [];
+  try {
+    return registry.list().slice(0, 40).map((item) => ({
+      title: String(item?.title ?? '').trim().slice(0, 80),
+      path: String(item?.path ?? '').trim(),
+    })).filter((item) => item.path);
+  } catch (error) {
+    ctx.logger?.warn?.('[whale] could not list workspaces:', error?.message ?? error);
+    return [];
+  }
+}
+
 /** Resolve submitted image ids to stored uploads; the client only ever names its own uploads. */
 async function resolveUploadedImages(stateDir, list) {
   const wanted = Array.isArray(list) ? list : [];
@@ -468,6 +484,175 @@ async function resolveUploadedImages(stateDir, list) {
     });
   }
   return images;
+}
+
+/** Whether two directory strings name the same folder (empty/missing never matches). */
+function sameFolder(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string' || !a.trim() || !b.trim()) return false;
+  return samePath(a, b);
+}
+
+/** Visible text of one DSH message content array. */
+function messageText(content) {
+  if (typeof content === 'string') return content.trim();
+  if (!Array.isArray(content)) return '';
+  return content
+    .filter((block) => block && block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('\n')
+    .trim();
+}
+
+/** UTC minute label used by the history tool output. */
+function isoMinute(ms) {
+  const time = new Date(ms);
+  return Number.isFinite(time.getTime()) ? `${time.toISOString().slice(0, 16).replace('T', ' ')}Z` : '';
+}
+
+/** User and assistant text from a raw DSH event list, in order. */
+function historyMessages(events) {
+  const out = [];
+  for (const event of events ?? []) {
+    if (event?.type === 'user/message') {
+      const text = messageText(event.data?.content);
+      if (text) out.push({ who: '用户', text, time: event.time });
+    } else if (event?.type === 'assistant/message') {
+      const text = messageText(event.data?.message?.content);
+      if (text) out.push({ who: '助手', text, time: event.time });
+    }
+  }
+  return out;
+}
+
+/** Batch title lookup; titles are optional decoration, never a reason to fail a read. */
+async function readSessionTitles(sessionQuery, ids, signal) {
+  const titles = new Map();
+  if (!ids.length || typeof sessionQuery?.readTitleSnapshots !== 'function') return titles;
+  try {
+    const observed = await sessionQuery.readTitleSnapshots(ids, signal);
+    for (const item of observed ?? []) {
+      if (item?.status === 'fulfilled') titles.set(item.sessionId, item.value?.title?.title ?? '');
+    }
+  } catch {}
+  return titles;
+}
+
+const HISTORY_TEXT_LIMIT = 800;
+
+/**
+ * Read-only access to DSH session history of the caller's own working
+ * directory. Cross-workspace reads are refused on purpose: a task dispatched
+ * into a project can look up what was done in that project before, but cannot
+ * read another project's chats.
+ */
+function registerHistoryTool(ctx) {
+  const tools = ctx.get('tools');
+  if (typeof tools?.register !== 'function') return;
+  ctx.effect(() => tools.register({
+    name: 'whale_history',
+    description: '只读查看当前工作目录里以前的 DSH 会话记录：list 列出最近会话，search 按关键词搜索，read 读取某个会话最近的消息。用户说“接着之前那个项目/上次聊的”或你需要前一次会话的上下文时使用；不会修改任何会话。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'search', 'read'], description: 'list 查看最近会话；search 按关键词检索；read 读取某个会话的最近消息。' },
+        query: { type: 'string', description: 'search 必填：要搜索的关键词（文件名、报错、项目名等）。' },
+        session_id: { type: 'string', description: 'read 必填：会话 ID（从 list 或 search 结果里取）。' },
+        limit: { type: 'integer', minimum: 1, maximum: 20, description: '返回条数上限：list/search 为会话数，read 为消息数。默认 list/search 8，read 10。' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: {
+      schema: { type: 'object', additionalProperties: false, properties: { text: { type: 'string' } }, required: ['text'] },
+      render: (_args, value) => [{ type: 'text', text: value.text }],
+    },
+    async execute(args, exec) {
+      const sessionQuery = ctx.get('sessionQuery');
+      if (typeof sessionQuery?.listSessions !== 'function') throw new Error('当前 DSH 没有可用的 sessionQuery 服务，无法读取历史会话。');
+      const cwd = exec?.agent?.session?.header?.cwd;
+      if (typeof cwd !== 'string' || !cwd.trim()) throw new Error('当前会话没有工作目录，无法读取历史会话。');
+      const callerId = exec?.agent?.session?.header?.id ?? exec?.agent?.session?.id;
+      const action = String(args.action ?? '');
+      const requested = Number.isInteger(args.limit) ? args.limit : undefined;
+      const limit = Math.min(20, Math.max(1, requested ?? (action === 'read' ? 10 : 8)));
+
+      if (action === 'list') {
+        const records = await sessionQuery.listSessions(exec.signal);
+        const own = (records ?? [])
+          .filter((record) => sameFolder(record.header?.cwd, cwd) && record.header?.id !== callerId)
+          .sort((left, right) => (right.header.createdAt ?? 0) - (left.header.createdAt ?? 0));
+        const picked = own.slice(0, limit);
+        if (!picked.length) return { text: `目录 ${cwd} 下没有其它 DSH 会话记录。` };
+        const titles = await readSessionTitles(sessionQuery, picked.map((record) => record.header.id), exec.signal);
+        const lines = picked.map((record) => `${record.header.id} | 创建 ${isoMinute(record.header.createdAt)} | ${titles.get(record.header.id) || '（无标题）'}`);
+        return { text: `目录 ${cwd} 中的 DSH 会话（最近 ${picked.length} 个，共 ${own.length} 个）：\n${lines.join('\n')}\n\n用 action=read 和 session_id 读取某个会话的最近消息。` };
+      }
+
+      if (action === 'search') {
+        const query = String(args.query ?? '').trim();
+        if (!query) throw new Error('search 需要 query（关键词）。');
+        const page = await sessionQuery.searchSessions({
+          query,
+          sessionFilters: [{ kind: 'cwd', values: [cwd] }],
+          limit,
+        }, { signal: exec.signal });
+        const hits = (page?.items ?? []).filter((hit) => hit.header?.id !== callerId).slice(0, limit);
+        if (!hits.length) return { text: `目录 ${cwd} 的会话里没有找到包含「${query}」的记录。` };
+        const titles = await readSessionTitles(sessionQuery, hits.map((hit) => hit.header.id), exec.signal);
+        const lines = hits.map((hit) => {
+          const snippet = String(hit.bestMatch?.snippet ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+          return `${hit.header.id} | 创建 ${isoMinute(hit.header.createdAt)} | ${titles.get(hit.header.id) || '（无标题）'}\n   ${snippet}`;
+        });
+        return { text: `在目录 ${cwd} 中搜索「${query}」命中 ${hits.length} 个会话：\n${lines.join('\n')}\n\n用 action=read 和 session_id 读取某个会话的最近消息。` };
+      }
+
+      if (action === 'read') {
+        const sessionId = String(args.session_id ?? '').trim();
+        if (!sessionId) throw new Error('read 需要 session_id。');
+        const snapshot = await sessionQuery.readSession(sessionId);
+        if (!sameFolder(snapshot?.session?.cwd, cwd)) throw new Error('只能读取当前工作目录（cwd 相同）的历史会话。');
+        const messages = historyMessages(snapshot.events);
+        if (!messages.length) return { text: `会话 ${sessionId} 没有可见的文字消息。` };
+        const shown = messages.slice(-limit).map((item) => {
+          const body = item.text.length > HISTORY_TEXT_LIMIT ? `${item.text.slice(0, HISTORY_TEXT_LIMIT)}…（已截断）` : item.text;
+          return `[${isoMinute(item.time)}] ${item.who}：${body}`;
+        });
+        const title = (await readSessionTitles(sessionQuery, [sessionId], exec.signal)).get(sessionId);
+        return { text: `会话 ${sessionId}${title ? `「${title}」` : ''}\n目录：${cwd}\n最近 ${shown.length} 条可见消息（共 ${messages.length} 条；只含文字，不含工具细节）：\n${shown.join('\n')}` };
+      }
+
+      throw new Error('action 只能是 list、search 或 read。');
+    },
+  }), 'whale: history tool');
+}
+
+/** QQ actions: status/list/continue are deterministic; everything else goes to the assistant. */
+export function createQQMessageHandler(core, assistant) {
+  return async (message) => {
+    if (message.action === 'status') {
+      return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status));
+    }
+    if (message.action === 'list') {
+      return core.snapshot().tasks.slice(0, 20).map((task) => ({
+        id: task.id, status: task.status, title: task.title, workdir: task.workdir,
+      }));
+    }
+    if (message.action === 'continue') {
+      const taskId = String(message.taskId ?? '').trim();
+      const text = String(message.text ?? '').trim();
+      try {
+        await core.continueTask(taskId, { text, ...(message.images?.length ? { images: message.images } : {}) });
+        const task = core.state.tasks[taskId];
+        const notice = `已按 /continue 并入 ${taskId}「${task?.title ?? ''}」，会在原执行会话里继续处理，完成后把结果发你。`;
+        core.appendFeed('whale', notice, taskId, 'accepted');
+        await core.save();
+        return { message: notice };
+      } catch (error) {
+        return { message: `未能并入 ${taskId}：${error?.message ?? error}` };
+      }
+    }
+    return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
+  };
 }
 
 /**
@@ -542,17 +727,16 @@ export function apply(ctx, config = {}) {
     void core.save();
   }
   const getCatalog = () => readCatalog(ctx);
-  const assistant = new WhaleAssistant({ ctx, core, getCatalog, logger: ctx.logger ?? console });
+  const assistant = new WhaleAssistant({
+    ctx, core, getCatalog,
+    getWorkspaces: () => listWorkspaces(ctx),
+    logger: ctx.logger ?? console,
+  });
   const advisor = new Advisor({ ctx, stateDir, getCatalog, logger: ctx.logger ?? console });
   const qq = new QQRemote({
     stateDir,
     logger: ctx.logger ?? console,
-    onMessage: async (message) => {
-      if (message.action === 'status') {
-        return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status));
-      }
-      return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
-    },
+    onMessage: createQQMessageHandler(core, assistant),
   });
   const runtime = {
     assistant, advisor, qq, stateDir,
@@ -577,6 +761,7 @@ export function apply(ctx, config = {}) {
   void advisor.init().catch((error) => ctx.logger?.warn?.('[whale] advisor init failed:', error));
   void qq.load().catch((error) => ctx.logger?.warn?.('[whale] QQ init failed:', error));
   registerQQFileTool(ctx, qq, core, stateDir, defaultWorkspace);
+  registerHistoryTool(ctx);
   ctx.effect(() => () => core.dispose(), 'whale: queue lifecycle');
   ctx.effect(
     () => ctx.webServer.register({

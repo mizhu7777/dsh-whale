@@ -12,15 +12,16 @@ const SYSTEM = [
   '2. 新建并派发独立任务：{"action":"dispatch","title":"简短标题","brief":"自包含的执行要求","acceptance":["可检查的验收点"],"workdir":"可选项目目录"}',
   '3. 简单问答/澄清/无需执行：{"action":"reply","message":"简洁有用的回复"}',
   '规则：',
-  '- 先对照提供的“已有事项”（编号、状态、原始需求和最近结果）。如果本次消息是在补充、纠正、返工、追问同一项工作，或要求继续同一交付物，必须用 continue 指向原事项的 taskId，不要新建任务。即使原事项已完成或已自动通过，也继续用它。',
+  '- 先对照提供的“已有事项”（编号、状态、原始需求和最近结果，含工作目录 dir）与“已有 DSH 工作区”。如果本次消息是在补充、纠正、返工、追问同一项工作，或要求继续同一交付物、同一个项目/仓库里以前做过的事，必须用 continue 指向原事项的 taskId，不要新建任务。即使原事项已完成或已自动通过，也继续用它。',
   '- 仅当本次是新工作（不同目标或不同交付物），或原事项已取消且用户明确要求重新开始时，才用 dispatch 新建。',
+  '- 用户只说“继续那个项目 / 接着上次那个”时，用「已有事项」的 dir 与「已有 DSH 工作区」匹配出指的是哪一个；能唯一对上一个未取消事项就 continue；对不上就用 reply 问清，不要凭猜测 dispatch。',
   '- 一条用户消息只对应一个动作；只能使用已有事项列表里真实存在的 taskId。',
   '- 相关事项正在执行中（状态 running 或 starting）时，不要新建，也不要用 continue；用 reply 告诉用户该事项仍在进行，请等它完成。',
   '- 相关事项只是在排队中（queued）时，用 continue 把补充并入同一事项。',
   '- 对需要实际工作（研究、写文件、改代码、整理、检查、交付）的请求使用 dispatch；简单问候、只问概念或缺少关键项目的纯澄清才用 reply。',
   '- 一条用户消息最多派发一个任务；不要虚构未提供的资料、路径或结果。',
   '- dispatch 的 brief 要自包含、说明目标与交付，不承诺由你亲自完成；acceptance 给 1–4 条具体验收点。',
-  '- workdir 仅在用户明确指定目录时填写；否则省略。',
+  '- dispatch 的 workdir：用户明确指定了目录就照填；用户提到一个在「已有 DSH 工作区」或「已有事项」里出现过的项目/仓库时，填该项目的绝对路径；不确定就省略或先问，不要编造路径。',
   '- continue 的 brief 可省略；原执行会话保留之前的对话上下文。',
   '- 不要声称已经完成执行；执行由 Whale 队列安排。',
   '- 你的回复保持简洁：默认 1–3 句自然语言，不写标题、表格或长清单；需要用户补充信息时只问一个具体问题。',
@@ -34,10 +35,11 @@ function imageMarker(images) {
 }
 
 export class WhaleAssistant {
-  constructor({ ctx, core, getCatalog, logger = console }) {
+  constructor({ ctx, core, getCatalog, getWorkspaces, logger = console }) {
     this.ctx = ctx;
     this.core = core;
     this.getCatalog = getCatalog;
+    this.getWorkspaces = getWorkspaces;
     this.logger = logger;
   }
 
@@ -137,6 +139,19 @@ export class WhaleAssistant {
     const catalog = await this.getCatalog();
     const settings = this.core.snapshot().settings;
     const route = settings.assistantModel || catalog.default;
+    const workspaces = [];
+    if (typeof this.getWorkspaces === 'function') {
+      try {
+        const listed = await this.getWorkspaces();
+        for (const item of Array.isArray(listed) ? listed.slice(0, 40) : []) {
+          const title = String(item?.title ?? '').trim().slice(0, 80);
+          const dir = String(item?.path ?? '').trim().slice(0, 300);
+          if (dir) workspaces.push({ title, dir });
+        }
+      } catch (error) {
+        this.logger.warn?.('[whale] could not list DSH workspaces for the assistant:', error?.message ?? error);
+      }
+    }
     const context = Object.values(this.core.state.tasks)
       .filter((task) => task.status !== 'cancelled')
       .sort((a, b) => (b.updatedAt ?? b.createdAt ?? 0) - (a.updatedAt ?? a.createdAt ?? 0))
@@ -145,6 +160,8 @@ export class WhaleAssistant {
         id: task.id,
         title: task.title,
         status: task.status,
+        dir: task.workdir,
+        updatedAt: new Date(task.updatedAt ?? task.createdAt ?? Date.now()).toISOString(),
         request: String(task.prompt ?? '').replace(/\s+/g, ' ').slice(0, 300),
         ...(task.summary ? { result: String(task.summary).replace(/\s+/g, ' ').slice(0, 600) } : {}),
       }));
@@ -153,6 +170,7 @@ export class WhaleAssistant {
       `默认工作区：${this.core.state.defaultWorkspace}`,
       workdir ? `用户本次填写的执行目录：${workdir}` : '',
       images.length ? `本次消息附带 ${images.length} 张用户粘贴的图片（${images.map((item) => item.name || '图片').join('、')}），需要看清图片内容再判断意图；任务执行时这些图片也会一并交给执行会话。` : '',
+      workspaces.length ? `已有 DSH 工作区（项目，供匹配用户说到的项目/目录；dir 是绝对路径）：${JSON.stringify(workspaces)}` : '',
       context.length ? `已有事项（判断是否续做同一事项时参考）：${JSON.stringify(context)}` : '',
       '用户消息：',
       original,

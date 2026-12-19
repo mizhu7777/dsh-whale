@@ -312,12 +312,48 @@ export class QQRemote {
       }
     }
     if (text === '/help' || text === '帮助') {
-      await this.send(target, '直接发需求即可交给 Whale 安排任务，例如：「帮我整理本周工作并输出 Markdown 到工作区」。\n/status 查看未结束事项。');
+      await this.send(target, [
+        '直接发需求即可交给 Whale 安排任务，例如：「帮我整理本周工作并输出 Markdown 到工作区」。',
+        '也可以发截图/图片（可附一句文字），Whale 会一并派发。',
+        '/tasks 查看最近事项（编号、状态、目录）',
+        '/continue T-3 补充要求 —— 不经过助手，直接把要求并入已有事项并复用原会话',
+        '/status 查看未结束事项',
+        '/help 查看本说明',
+      ].join('\n'));
       return;
     }
     if (text === '/status' || text === '进度') {
       const tasks = (await this.onMessage({ action: 'status' })) ?? [];
       await this.send(target, tasks.length ? tasks.map((t) => `${t.id} ${this.statusLabel(t.status)} ${t.title}`).join('\n') : '当前没有未结束事项。');
+      return;
+    }
+    if (text === '/tasks' || text === '/list' || text === '事项') {
+      const tasks = (await this.onMessage({ action: 'list' })) ?? [];
+      await this.send(target, tasks.length
+        ? tasks.map((t) => `${t.id} ${this.statusLabel(t.status)} ${t.title}${t.workdir ? `\n   ${t.workdir}` : ''}`).join('\n')
+        : '当前没有事项。');
+      return;
+    }
+    const direct = /^\/continue\s+(T-\d+)(?:\s+([\s\S]+))?$/i.exec(text);
+    if (direct) {
+      const taskId = direct[1];
+      const followUp = (direct[2] ?? '').trim()
+        || (images.length ? '（用户从 QQ 发来图片，没有额外文字说明；请结合图片内容继续处理。）' : '');
+      if (!followUp) {
+        await this.send(target, '用法：/continue T-3 要补充的要求。用 /tasks 查看事项编号。');
+        return;
+      }
+      try {
+        const result = await this.onMessage({ action: 'continue', taskId, text: followUp, images });
+        const reply = result?.message ?? result?.reply;
+        if (reply) await this.send(target, reply);
+      } catch (error) {
+        await this.send(target, `未能并入 ${taskId}：${error?.message ?? error}`).catch(() => {});
+      }
+      return;
+    }
+    if (/^\/continue\b/i.test(text)) {
+      await this.send(target, '用法：/continue T-3 要补充的要求。用 /tasks 查看事项编号。');
       return;
     }
     const prompt = text || '（用户从 QQ 发来图片，没有文字说明。请先看清图片内容，再决定怎么处理。）';

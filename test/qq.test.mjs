@@ -50,6 +50,18 @@ async function makeRemote(t, connectors) {
   return { remote, dir, calls };
 }
 
+async function makeCommandRemote(t, connectors, onMessage) {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-qq-cmd-'));
+  t.after(async () => { await new Promise((r) => setTimeout(r, 20)); await fs.rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 20 }); });
+  const remote = new QQRemote({ stateDir: dir, connectors, logger: quiet, onMessage });
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+  return { remote, dir };
+}
+
 test('a non-owner private message cannot command Whale', async (t) => {
   const { connectors } = fakeConnectors();
   const { remote, calls } = await makeRemote(t, connectors);
@@ -230,4 +242,35 @@ test('an image the owner sends from QQ is downloaded and handed to the assistant
   assert.match(calls[0].images[0].path, /uploads/);
   assert.match(calls[0].text, /没有文字说明/);
   assert.deepEqual(await fs.readFile(calls[0].images[0].path), png);
+});
+
+test('QQ /tasks lists items with their working directory', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return [{ id: 'T-3', status: 'done', title: '整理周报', workdir: 'D:\\work\\proj' }];
+  });
+  await remote.handleInbound({}, { messageId: 'm-tasks', senderId: 'OWNER', content: '/tasks', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  assert.equal(calls[0].action, 'list');
+  assert.match(sent.at(-1).text, /T-3 已完成 整理周报/);
+  assert.match(sent.at(-1).text, /D:\\work\\proj/);
+});
+
+test('QQ /continue merges into the named task without the assistant', async (t) => {
+  const { connectors, sent } = fakeConnectors();
+  const calls = [];
+  const { remote } = await makeCommandRemote(t, connectors, async (msg) => {
+    calls.push(msg);
+    return { message: '已按 /continue 并入 T-3，完成后把结果发你。' };
+  });
+  await remote.handleInbound({}, { messageId: 'm-cont', senderId: 'OWNER', content: '/continue T-3 再补一个字段', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  assert.equal(calls[0].action, 'continue');
+  assert.equal(calls[0].taskId, 'T-3');
+  assert.equal(calls[0].text, '再补一个字段');
+  assert.match(sent.at(-1).text, /并入 T-3/);
+
+  await remote.handleInbound({}, { messageId: 'm-cont-bad', senderId: 'OWNER', content: '/continue', replyTarget: { scope: 'c2c', targetId: 'OWNER' } });
+  assert.equal(calls.length, 1);
+  assert.match(sent.at(-1).text, /用法：\/continue T-3/);
 });

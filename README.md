@@ -20,7 +20,7 @@ Whale 的目标是让 DSH 用户无需离开现有工作环境，就可以完成
 
 > **独立开发声明**：Whale 不是 MiniMax 官方插件，也不是 MiniMax Code 的官方移植，与 MiniMax 不存在官方授权、合作或代码继承关系。设计灵感来源为 MiniMax Code 的 [Bunny](https://code.minimax.cn/docs/bunny/overview) 与 [Advisor](https://code.minimax.cn/docs/code/agents/advisor)；Bunny 的开源实现也作为任务队列、执行分层与顾问模式的参考。见[详细说明](docs/DETAIL.md)。
 
-当前版本为 `0.2.2`（界面标记为 MVP）。
+当前版本为 `0.2.3`（界面标记为 MVP）。
 
 ## 功能总览
 
@@ -31,13 +31,15 @@ Whale 的目标是让 DSH 用户无需离开现有工作环境，就可以完成
 - **新任务与已有任务识别**：Whale 助手会收到本次消息和已有事项摘要（最多最近 12 个未取消事项的标题、状态、原始需求前 300 字符、最近结果前 600 字符），据此返回三种动作之一：新建任务（dispatch）、续做已有事项（continue）或直接回复（reply）。这是模型语义判断，不是关键词或哈希级的确定性去重。
 - **执行简报**：对新任务，助手生成标题、自包含的执行简报和 0–4 条验收要点（也会尝试识别用户明确提到的目录）；验收要点随执行提示交给执行会话，仅作提示，**Whale 不会据此自动判断质量**。助手分类失败时会回退为按原始需求直接派发，并在消息流里给出提示。
 - **独立 DSH 原生会话派发**：新任务通过 DSH `sessionController` 创建独立原生会话，标题为 `Whale · <标题>`，出现在 DSH 会话列表；权限审批仍在该原生会话中由 DSH 处理，Whale 不绕过。
+- **项目识别（工作区地图）**：助手分类时除了最近 12 个未取消事项，还会拿到每个事项的**工作目录**和**更新时间**，以及当前 DSH 已注册工作区的「标题 + 绝对路径」。因此「接着 1110-agent 那个项目改一下」「继续上次那个商汤的活」能匹配到已有事项或工作区，判为续做或填对执行目录，而不是盲目新建到默认工作区。
+- **历史会话只读检索**：任务会话里可以用 `whale_history` 工具（`list` / `search` / `read`）查看**当前工作目录**以前 DSH 会话的文字记录，用户说「接着之前那个项目」时任务可以自己把旧上下文读回来。它只读、不修改会话，且拒绝跨目录读取（别的项目的聊天读不到）。
 - **持久化任务队列**：队列和状态保存在 `state.json`。默认最多并行 `2` 项（可按配置调整为 1–8）。支持暂停/继续队列、取消、重试。暂停状态会持久化，重启后仍保持暂停，直到点击「继续队列」。
 - **多任务并行**：最多 `maxParallel` 个处于 `starting` / `running` 的 Whale 任务同时执行；其余任务按创建时间排队。未指定执行目录的任务共用默认工作区，磁盘文件共享，见[明确边界](#明确边界)。
 - **任务状态和执行进度管理**：状态为 `queued`（排队中）、`starting`（启动中）、`running`（执行中）、`done`（已完成）、`failed`（失败）或 `cancelled`（已取消）。面板展示进行中、待处理和失败计数，卡片显示目录、关联会话 ID 的短前缀以及更新时间。
 - **同一事项续做**：当助手判定新消息属于同一工作的补充、纠正或要求返工时，会并入原事项并复用原执行会话（若原任务已有会话）；不会新建第二条事项。原事项仍在执行中时，助手会提示等待，不会中途追加或并发启动第二次。
 - **失败处理和重试**：执行会话出错、返回非正常结束或没有可阅读的文本报告时，任务标为失败并显示错误原因；已取消事项也保留记录。失败或已取消的事项可以点「重试」：重新排队、尝试次数加 1，并为这次尝试新建执行会话（不自动重试）。
 - **任务结果汇报（口语化、默认简短）**：任务正常结束时，**执行完成后自动标记为已完成**，并保存执行会话最后返回的文本；面板与 QQ 只加一句「已完成」前缀，其余原样展示。执行提示要求它像同事口头汇报一样用 2–4 段自然语言说明做了什么、结果、文件路径和注意事项，**默认不写标题、表格或长清单**；需要结构化长报告时，请在需求里明确说。**完成状态只表示执行会话正常结束并返回了文本，不代表 Whale 已对代码质量、业务正确性或最终交付结果做过独立验证。**
-- **QQ 远程协作**：在设置里用手机 QQ 扫码创建并绑定 Whale 专用机器人；绑定后仅绑定者本人私聊可以发送指令。支持直接发需求、`/help` 或 `帮助`、`/status` 或 `进度`；任务结果/失败会主动回传。也可以**直接发图片**（PNG/JPEG/GIF/WebP，单张 ≤10 MB，最多 4 张，可带一句文字说明）：Whale 会把图片下载到 `stateDir/uploads/`，和文字一起交给助手理解并随任务派发。QQ 发来的任务与网页任务进入同一队列、同一事项列表。
+- **QQ 远程协作**：在设置里用手机 QQ 扫码创建并绑定 Whale 专用机器人；绑定后仅绑定者本人私聊可以发送指令。支持直接发需求、`/help` 或 `帮助`、`/status` 或 `进度`、`/tasks` 或 `/list`（列出最近事项及目录）、`/continue T-3 补充要求`（**不经过助手模型**，直接把要求并入已有事项并复用原执行会话）。任务结果/失败会主动回传。也可以**直接发图片**（PNG/JPEG/GIF/WebP，单张 ≤10 MB，最多 4 张，可带一句文字说明）：Whale 会把图片下载到 `stateDir/uploads/`，和文字一起交给助手理解并随任务派发。QQ 发来的任务与网页任务进入同一队列、同一事项列表。
 - **文件回传送达同一个 QQ 私聊**：任务可调用 `whale_send_file`，把生成的截图、图片或文件通过**Whale 自己绑定的机器人**发到绑定者私聊。它与 DSH「QQ 机器人」插件里绑定的机器人是两个不同 AppID 的机器人；Whale 不会借用另一个机器人的发送通道。
 
 > 说明：续做保留原任务 ID。原任务已有 `sessionId` 时，后续要求会发回该 DSH 执行会话；若原会话已被删除或无法恢复，继续操作会失败并显示原因，不会静默改用另一会话。原任务还没有会话时（例如在创建会话前就失败），补充需求会合并进原任务并重新排队。已取消事项不能经续做合并，可在卡片点「重试」或用新消息重新提交。同一事项一次只运行一个执行过程。
@@ -163,9 +165,10 @@ dsh plugin --profile <profile> add github:mizhu7777/dsh-whale#<完整 commit>
 1. Whale → 「设置」→「QQ 远程协作」→ 点击「用 QQ 扫码绑定」。
 2. 用手机 QQ 扫描显示的二维码，并按提示创建/绑定 Whale 专用机器人；绑定成功显示「已绑定」及连接状态。
 3. 绑定后，只有**创建者本人**在 QQ **私聊（c2c）** 发来的消息会被处理；群聊和其他人的私聊会被忽略。入站支持文字和图片（PNG/JPEG/GIF/WebP，单张 ≤10 MB，最多 4 张）；其他类型的附件暂不处理。出站的任务结果与文件用 Whale 自己的机器人发送。
-4. 在 QQ 私聊里直接发送需求即可交给 Whale；`/help` 或 `帮助` 查看用法，`/status` 或 `进度` 查看未结束的事项。
-5. 任务完成或失败会推送到绑定者的 QQ 私聊；QQ 凭据只保存在本机 `qq-credentials.json`，`/whale/api/qq-state` 不返回 AppSecret。
-6. 点击「解绑 QQ」会停止机器人并删除本机 `qq-credentials.json`；需要重新扫码绑定。
+4. 常用命令：`/tasks`（或 `/list`）列出最近事项和目录；`/continue T-3 再补一个字段` 把要求并入 `T-3` 并复用原会话——它不经过助手模型，助手不可用时也能用；`/status` 查看未结束事项。
+5. 在 QQ 私聊里直接发送需求即可交给 Whale；`/help` 或 `帮助` 查看用法。
+6. 任务完成或失败会推送到绑定者的 QQ 私聊；QQ 凭据只保存在本机 `qq-credentials.json`，`/whale/api/qq-state` 不返回 AppSecret。
+7. 点击「解绑 QQ」会停止机器人并删除本机 `qq-credentials.json`；需要重新扫码绑定。
 
 QQ 凭据保存在本机文件里包含机器人 AppID / AppSecret 和绑定者 OpenID，请勿把该文件提交到 git 或分享给他人（它已在 `.gitignore` 中）。QQ 连接/扫码由腾讯官方连接器 SDK 完成；当前实现依赖 DSH 已安装的 QQ SDK 包。
 
@@ -211,13 +214,14 @@ QQ 凭据保存在本机文件里包含机器人 AppID / AppSecret 和绑定者 
 
 ## 明确边界
 
-- 当前为 `0.2.2` MVP：一次提交只产生**一个**事项，不会把一句话自动拆成多个独立任务或子任务；后续补充可通过助手判定并入原事项。
+- 当前为 `0.2.3` MVP：一次提交只产生**一个**事项，不会把一句话自动拆成多个独立任务或子任务；后续补充可通过助手判定并入原事项。
 - **执行完成后自动标记为已完成**仅表示执行会话正常结束并返回了可读的文本报告。Whale 不做代码质量、业务正确性或最终交付结果的独立验收，也不对交付物做额外评分；需要人工审核。
 - 不接管、不监督任意已有的 DSH 会话；只创建并管理自己的 Whale 执行会话。不跨 DSH 实例/远程机器编排；`QQ` 是面向绑定者的远程指挥渠道，不是多实例管理器。
 - 权限审批不自动批准、不绕过；遇到 DSH 审批请到对应的 `Whale · …` 原生会话处理。
 - 失败不自动重试、超时无自动回收；Whale 重载/DSH 重启时正在执行的任务标为失败，需要手动重试，排队任务在队列未暂停时恢复调度。
 - 不自动合并代码，不记录模型 API 密钥。Whale 的设置只保存模型路由/推理强度；模型凭据由 DSH 自身管理。
 - 默认工作区为 Windows 路径 `D:\DSH\2026\Whale`；其他平台必须显式配置。
+- `whale_history` 只能读取与调用会话**完全相同的 cwd** 的历史会话；跨项目读取会被拒绝，这是刻意的工作区隔离。它只返回文字消息，不含工具调用细节和推理块。
 - 图片入口只有两个：Whale 面板粘贴/拖入，或绑定者本人从 QQ 私聊发来；QQ 入站的其他附件类型不处理。执行模型不支持图片输入时图片会降级为文件路径。当前未提供交付物索引、独立质量验收代理、跨机器同步或自动代码合并。
 
 ## 与其他 DSH Agent 管理插件的区别
@@ -279,13 +283,15 @@ npm test
 - `core.js` 是不依赖 DSH 的队列状态机，可用假执行器单元测试。`index.js` 使用 DSH 的 `sessionController` 创建/命名/提示/继续/取消原生会话。
 - `client.js` 通过 `main`、`sidebar.panellist`、`conversation.input.model.options`、`conversation.input.model.pane` 槽位注册界面，并只调用同源 `/whale/api/*`。
 - 服务端模块：`assistant.js`（助手分类）、`advisor.js`（顾问）、`qq.js`（QQ 桥接）、`settings.js`（模型与顾问设置校验）。
-- 本地验证（2026-12-19）：`npm run check` 通过；`npm test` 44/44 通过。测试覆盖队列/恢复、助手决策与图片附件、上传→派发的图片链路、QQ 图片入站下载、顾问摘录与定期审阅、QQ 绑定/文件发送与凭据边界、图标与界面文本回归。测试不替代真实环境中的模型、QQ 或图片视觉输入端到端验证。
+- 本地验证（2026-12-19）：`npm run check` 通过；`npm test` 49/49 通过。测试覆盖队列/恢复、助手决策与图片附件、上传→派发的图片链路、QQ 图片入站与 `/tasks` `/continue` 命令、工作区与目录上下文、`whale_history` 的目录隔离、顾问摘录与定期审阅、QQ 绑定/文件发送与凭据边界、图标与界面文本回归。测试不替代真实环境中的模型、QQ 或图片视觉输入端到端验证。
 
 ## English overview
 
 Whale is an independent DeepSeek Harness (DSH) plugin that combines a task manager with an AI advisor. It takes requests from a sidebar panel or a bound QQ bot, classifies follow-ups into the same task, dispatches new work to independent native DSH sessions, and manages a persistent queue with pause/resume, cancel and retry. Completing a task marks it **done** when its execution session ends normally with a text report; this is **not** an independent quality check.
 
 Pasted or dropped screenshots, and images the bound owner sends from QQ (PNG/JPEG/WebP/GIF, up to 4 images of 10 MB each), travel with the task as real image attachments to the execution session, so vision-capable task models can see them; a model without image input receives the stored file path instead. Tasks can deliver generated files to the bound owner's QQ private chat through `whale_send_file`, which uses Whale's own dedicated bot — a different bot and AppID from the profile-level DSH QQ bot plugin.
+
+The assistant also sees each recent task's working directory and the registered DSH workspace list, so "continue in that project from last time" resolves to the right item or folder. Task sessions get a read-only `whale_history` tool (`list` / `search` / `read`) over prior DSH sessions of the same working directory only. Over QQ, `/tasks` lists recent items with their directories and `/continue T-3 …` merges a follow-up into an existing item through the same session without involving the assistant model.
 
 An optional per-conversation advisor model can review the work in two modes: on-demand (`whale_consult_advisor`, called by the main model) or periodic (every N main-model steps, default 5). It returns advice as text only and has no tools or file-write access. Enabling it sends a transcript excerpt (up to roughly 14,000 characters of text, including clipped tool call arguments/results, excluding reasoning and images) to the selected advisor model provider through DSH.
 

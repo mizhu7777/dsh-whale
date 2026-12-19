@@ -4,12 +4,12 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { apply } from '../index.js';
+import { apply, createQQMessageHandler } from '../index.js';
 
 const quiet = { info() {}, warn() {}, error() {} };
 
 /** Minimal Host context: records tool registrations and the HTTP handler. */
-function fakeHost({ prompts }) {
+function fakeHost({ prompts, sessionQuery, workspaces = [] }) {
   const disposers = [];
   const record = { tools: [], handlers: [], events: [], prompts };
   const agent = {
@@ -49,10 +49,11 @@ function fakeHost({ prompts }) {
       }
       if (name === 'workspaceRegistry') {
         return {
-          list() { return []; },
+          list() { return workspaces; },
           async create(cwd) { return { id: 'ws-1', path: cwd }; },
         };
       }
+      if (name === 'sessionQuery') return sessionQuery;
       return undefined;
     },
     on(event, handler) { record.events.push({ event, handler }); },
@@ -192,4 +193,99 @@ test('whale_send_file is registered and refuses files outside the Whale/task roo
   const outside = path.join(root, 'outside.txt');
   await fs.writeFile(outside, 'secret');
   await assert.rejects(() => tool.execute({ file_path: outside }), /只允许发送/);
+});
+
+test('whale_history lists, searches, and reads same-directory sessions only', async (t) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-history-'));
+  const cwd = 'D:\\work\\alpha';
+  const sessionQuery = {
+    async listSessions() {
+      return [
+        { header: { id: 's-old', cwd, createdAt: 2000 } },
+        { header: { id: 's-new', cwd, createdAt: 3000 } },
+        { header: { id: 's-foreign', cwd: 'D:\\work\\beta', createdAt: 4000 } },
+        { header: { id: 's-caller', cwd, createdAt: 5000 } },
+      ];
+    },
+    async readTitleSnapshots(ids) {
+      return ids.map((id) => ({
+        sessionId: id, status: 'fulfilled',
+        value: { title: { title: id === 's-new' ? '新会话' : '旧会话' } },
+      }));
+    },
+    async searchSessions(request) {
+      assert.equal(request.sessionFilters[0].kind, 'cwd');
+      assert.deepEqual(request.sessionFilters[0].values, [cwd]);
+      return {
+        items: [{
+          header: { id: 's-new', cwd, createdAt: 3000 },
+          bestMatch: { snippet: '改接口的超时问题' },
+        }],
+      };
+    },
+    async readSession(id) {
+      if (id === 's-foreign') {
+        return {
+          session: { id: 's-foreign', cwd: 'D:\\work\\beta', createdAt: 4000 },
+          events: [{ type: 'user/message', time: 4000, data: { content: [{ type: 'text', text: '别的项目' }] } }],
+        };
+      }
+      if (id !== 's-new') throw new Error('missing');
+      return {
+        session: { id: 's-new', cwd, createdAt: 3000 },
+        events: [
+          { type: 'user/message', time: 3000, data: { content: [{ type: 'text', text: '帮我改接口' }] } },
+          { type: 'assistant/message', time: 4000, data: { message: { content: [{ type: 'reasoning', text: 'hidden' }, { type: 'text', text: '改好了' }] } } },
+        ],
+      };
+    },
+  };
+  const host = fakeHost({ prompts: [], sessionQuery });
+  t.after(async () => {
+    host.dispose();
+    await fs.rm(root, { recursive: true, force: true });
+  });
+  apply(host.ctx, { stateDir: path.join(root, 'state'), defaultWorkspace: path.join(root, 'work') });
+  const tool = host.record.tools.find((item) => item.name === 'whale_history');
+  assert.ok(tool, 'whale_history registered');
+  const exec = { agent: { session: { header: { cwd, id: 's-caller' } } } };
+
+  const listed = await tool.execute({ action: 'list' }, exec);
+  assert.match(listed.text, /s-new/);
+  assert.match(listed.text, /新会话/);
+  assert.doesNotMatch(listed.text, /s-foreign/);
+  assert.doesNotMatch(listed.text, /s-caller/);
+
+  const searched = await tool.execute({ action: 'search', query: '超时' }, exec);
+  assert.match(searched.text, /改接口的超时问题/);
+  assert.match(searched.text, /s-new/);
+
+  const read = await tool.execute({ action: 'read', session_id: 's-new' }, exec);
+  assert.match(read.text, /用户：帮我改接口/);
+  assert.match(read.text, /助手：改好了/);
+  assert.doesNotMatch(read.text, /hidden/);
+
+  await assert.rejects(() => tool.execute({ action: 'read', session_id: 's-foreign' }, exec), /只能读取当前工作目录/);
+});
+
+test('QQ command handler lists tasks and continues the named task without the assistant', async () => {
+  const calls = [];
+  const core = {
+    state: { tasks: { 'T-3': { id: 'T-3', title: '改接口', workdir: 'D:\\work\\alpha', status: 'done' } } },
+    snapshot: () => ({ tasks: [{ id: 'T-3', status: 'done', title: '改接口', workdir: 'D:\\work\\alpha' }] }),
+    async continueTask(id, input) { calls.push(['continue', id, input.text]); },
+    appendFeed(role, text, taskId, kind) { calls.push(['feed', role, taskId, kind]); },
+    async save() { calls.push(['save']); },
+  };
+  const assistant = { async handleMessage() { throw new Error('assistant must not be called for commands'); } };
+  const handle = createQQMessageHandler(core, assistant);
+  assert.deepEqual(await handle({ action: 'list' }), [
+    { id: 'T-3', status: 'done', title: '改接口', workdir: 'D:\\work\\alpha' },
+  ]);
+  const result = await handle({ action: 'continue', taskId: 'T-3', text: '再加一个字段' });
+  assert.match(result.message, /已按 \/continue 并入 T-3/);
+  assert.equal(calls[0][0], 'continue');
+  assert.equal(calls[0][2], '再加一个字段');
+  assert.ok(calls.some((item) => item[0] === 'feed' && item[3] === 'accepted'));
+  assert.ok(calls.some((item) => item[0] === 'save'));
 });
