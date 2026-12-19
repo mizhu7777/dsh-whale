@@ -53,7 +53,7 @@ export function publicCatalog(catalog) {
 export const ADVISOR_MODES = ['off', 'on-demand', 'periodic'];
 
 export function defaultAdvisor() {
-  return { mode: 'off', model: null, everySteps: 5 };
+  return { mode: 'off', model: null, everySteps: 5, finalReview: false };
 }
 
 /**
@@ -66,12 +66,18 @@ export function normalizeAdvisor(input, previous, catalog) {
   const mode = ADVISOR_MODES.includes(input.mode) ? input.mode : previous.mode;
   const everySteps = Number.isInteger(input.everySteps)
     ? Math.max(1, Math.min(1000, input.everySteps)) : previous.everySteps;
+  // Delivery review is off unless a session explicitly turns it on; configs
+  // written before this flag existed must keep behaving like off.
+  // The switch is stored independently of the mode and only bites in periodic
+  // mode, so returning to periodic restores what the user last chose.
+  const finalReview = typeof input.finalReview === 'boolean'
+    ? input.finalReview : previous.finalReview === true;
   let model = previous.model;
   if (input.model === null) model = null;
   else if (input.model !== undefined) model = normalizeRoute(input.model, catalog);
   // The model may have become unavailable since it was saved. Keep the mode
   // and expose that explicit disabled state instead of silently using another model.
-  return { mode, model, everySteps };
+  return { mode, model, everySteps, finalReview };
 }
 
 export function advisorModeLabel(mode) {

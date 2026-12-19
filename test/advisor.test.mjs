@@ -115,9 +115,9 @@ test('advisor settings roll back in memory when persistence fails', async () => 
   advisor.persist = async () => { throw new Error('disk full'); };
   const desired = { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 3 };
   await assert.rejects(() => advisor.set('s1', desired), /disk full/);
-  assert.deepEqual(advisor.get('s1'), { mode: 'off', model: null, everySteps: 5 });
+  assert.deepEqual(advisor.get('s1'), { mode: 'off', model: null, everySteps: 5, finalReview: false });
 
-  const previous = { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 };
+  const previous = { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5, finalReview: false };
   advisor.settings.sessions.s1 = previous;
   await assert.rejects(() => advisor.set('s1', desired), /disk full/);
   assert.deepEqual(advisor.get('s1'), previous);
@@ -145,6 +145,15 @@ test('new conversations inherit advisor defaults only when enabled', () => {
   assert.deepEqual(cfg.model, { provider: 'p', model: 'm' });
   advisor.settings.defaults = { enabled: false };
   assert.equal(advisor.get('fresh').mode, 'off');
+});
+
+test('a session config written before the delivery-review switch loads as off', () => {
+  const advisor = new Advisor({
+    ctx: { on() {}, get() {}, effect(fn) { fn(); }, llm: {} },
+    stateDir: 'unused', getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.sessions.s1 = { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 5 };
+  assert.equal(advisor.get('s1').finalReview, false);
 });
 
 test('an on-demand consultation failure returns actionable text and records the outcome', async () => {
@@ -242,4 +251,72 @@ test('a stored default-on advisor settings without a model is repaired on load',
   } finally {
     await fsp.rm(dir, { recursive: true, force: true });
   }
+});
+
+const reviewableSession = () => {
+  const appended = [];
+  return {
+    appended,
+    header: { origin: 'user', delegationDepth: 0 },
+    snapshotEvents: () => [{ type: 'user/message', data: { content: [{ type: 'text', text: 'hi' }], source: { kind: 'user' } } }],
+    append: (type, data) => appended.push({ type, data }),
+  };
+};
+
+const advisingContext = (calls) => ({
+  on() {}, get() {}, effect(fn) { fn(); },
+  llm: {
+    async *stream() {
+      calls.push(1);
+      yield { type: 'text-delta', text: '建议：补跑测试。' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  },
+});
+
+test('the delivery review stays silent unless the session turns its own switch on', async () => {
+  const calls = [];
+  const advisor = new Advisor({
+    ctx: advisingContext(calls), stateDir: 'unused',
+    getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.sessions.s1 = { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 5 };
+  const session = reviewableSession();
+  await advisor.finalReview({ id: 's1', session }, 1, undefined);
+  assert.equal(calls.length, 0);
+  assert.equal(session.appended.length, 0);
+});
+
+test('the delivery review appends one marked message per turn when switched on', async () => {
+  const calls = [];
+  const advisor = new Advisor({
+    ctx: advisingContext(calls), stateDir: 'unused',
+    getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.sessions.s1 = {
+    mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 5, finalReview: true,
+  };
+  const session = reviewableSession();
+  const agent = { id: 's1', session };
+  await advisor.finalReview(agent, 1, undefined);
+  await advisor.finalReview(agent, 1, undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(session.appended.length, 1);
+  assert.equal(session.appended[0].type, 'user/message');
+  assert.match(session.appended[0].data.content[0].text, /^\[Whale 顾问 · 交付审阅/);
+});
+
+test('on-demand sessions never get an automatic delivery review', async () => {
+  const calls = [];
+  const advisor = new Advisor({
+    ctx: advisingContext(calls), stateDir: 'unused',
+    getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  advisor.settings.sessions.s1 = {
+    mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5, finalReview: true,
+  };
+  const session = reviewableSession();
+  await advisor.finalReview({ id: 's1', session }, 1, undefined);
+  assert.equal(calls.length, 0);
+  assert.equal(session.appended.length, 0);
 });

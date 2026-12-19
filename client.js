@@ -534,7 +534,10 @@ window.__ModuleLoader__.load({
 
       useEffect(() => {
         if (saved && !touched.current) {
-          setDraft({ mode: saved.mode, model: saved.model, everySteps: saved.everySteps });
+          setDraft({
+            mode: saved.mode, model: saved.model,
+            everySteps: saved.everySteps, finalReview: saved.finalReview === true,
+          });
           setDefaultOn(Boolean(saved.defaults?.enabled));
         }
       }, [saved]);
@@ -564,11 +567,15 @@ window.__ModuleLoader__.load({
           const every = Math.max(1, Math.min(1000, Math.trunc(Number(draft.everySteps)) || 5));
           const result = await api('advisor-set', {
             sessionId, mode: draft.mode, model: draft.mode === 'off' ? draft.model : draft.model, everySteps: every,
+            finalReview: draft.finalReview === true,
           });
           const merged = { ...saved, ...result, catalog };
           setAdvisorCache(sessionId, merged);
           touched.current = false;
-          setDraft({ mode: merged.mode, model: merged.model, everySteps: merged.everySteps });
+            setDraft({
+              mode: merged.mode, model: merged.model,
+              everySteps: merged.everySteps, finalReview: merged.finalReview === true,
+            });
           setOk('已保存，当前对话生效。');
         } catch (err) {
           setError(err?.message ? String(err.message) : String(err));
@@ -602,7 +609,11 @@ window.__ModuleLoader__.load({
                 const next = event.target.checked;
                 setDefaultOn(next);
                 try {
-                  await api('advisor-defaults-set', { enabled: next, mode: draft.mode, everySteps: Math.max(1, Math.min(1000, Math.trunc(Number(draft.everySteps)) || 5)), model: draft.model });
+                  await api('advisor-defaults-set', {
+                    enabled: next, mode: draft.mode,
+                    everySteps: Math.max(1, Math.min(1000, Math.trunc(Number(draft.everySteps)) || 5)),
+                    model: draft.model, finalReview: draft.finalReview === true,
+                  });
                   setOk(next ? '已设为新会话默认（当前设置）。' : '已关闭新会话默认。');
                 } catch (err) { setError(err?.message ? String(err.message) : String(err)); }
               },
@@ -621,14 +632,23 @@ window.__ModuleLoader__.load({
             onChange: (value) => update({ model: withEffort(draft.model, value) }),
           }),
           h('p', null, draft.model ? `当前：${routeName(draft.model, catalog)}` : '请选择可用的顾问模型，建议选推理能力更强的。')),
-        draft.mode === 'periodic' ? h('div', { className: 'wh-field' },
-          h('label', { className: 'wh-label', htmlFor: 'wh-advisor-every' }, '每隔多少步审阅一次'),
-          h('input', {
-            id: 'wh-advisor-every', className: 'wh-input', type: 'number', min: 1, max: 1000, step: 1,
-            value: draft.everySteps, disabled: locked,
-            onChange: (event) => update({ everySteps: Number(event.target.value) }),
-          }),
-          h('p', null, '主模型每回复一次算一步；同一回复中调用多个工具也算一步。')) : null,
+        draft.mode === 'periodic' ? h('div', null,
+          h('div', { className: 'wh-field' },
+            h('label', { className: 'wh-label', htmlFor: 'wh-advisor-every' }, '每隔多少步审阅一次'),
+            h('input', {
+              id: 'wh-advisor-every', className: 'wh-input', type: 'number', min: 1, max: 1000, step: 1,
+              value: draft.everySteps, disabled: locked,
+              onChange: (event) => update({ everySteps: Number(event.target.value) }),
+            }),
+            h('p', null, '主模型每回复一次算一步；同一回复中调用多个工具也算一步。')),
+          h('div', { className: 'wh-field' },
+            h('label', { className: 'wh-label' },
+              h('input', {
+                type: 'checkbox', checked: draft.finalReview === true, disabled: locked,
+                onChange: (event) => update({ finalReview: event.target.checked }),
+              }),
+              ' 每轮结束时追加交付审阅（默认关）'),
+            h('p', null, '开启后每轮结束再请顾问看一次最终回复；只有挑出问题才补一条带标记的消息，没意见不显示，也不会拦住交付。仅定期审阅模式可用。'))) : null,
         error ? h('div', { className: 'wh-note-err', role: 'alert' }, error) : null,
         ok ? h('div', { className: 'wh-note-ok' }, ok) : null,
         h('div', { className: 'wh-save-row' },

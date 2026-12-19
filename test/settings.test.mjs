@@ -49,17 +49,21 @@ test('public catalog omits connection data and keeps reasoning metadata', () => 
 
 test('advisor settings validate mode, interval, and model availability', () => {
   const previous = defaultAdvisor();
-  assert.deepEqual(previous, { mode: 'off', model: null, everySteps: 5 });
+  assert.deepEqual(previous, { mode: 'off', model: null, everySteps: 5, finalReview: false });
   assert.deepEqual(ADVISOR_MODES, ['off', 'on-demand', 'periodic']);
 
   const route = { provider: 'deepseek-account', model: 'deepseek-pro' };
   const next = normalizeAdvisor({ mode: 'periodic', model: route, everySteps: 12 }, previous, catalog);
-  assert.deepEqual(next, { mode: 'periodic', model: route, everySteps: 12 });
+  assert.deepEqual(next, { mode: 'periodic', model: route, everySteps: 12, finalReview: false });
 
   // Interval clamps into range, invalid mode falls back, and a model that
   // left the catalog is dropped rather than silently replaced.
   assert.equal(normalizeAdvisor({ everySteps: 0 }, next, catalog).everySteps, 1);
   assert.equal(normalizeAdvisor({ everySteps: 5000 }, next, catalog).everySteps, 1000);
+  // The delivery review belongs to periodic mode only and is off unless asked.
+  assert.equal(normalizeAdvisor({}, { mode: 'periodic', model: route, everySteps: 5 }, catalog).finalReview, false);
+  assert.equal(normalizeAdvisor({ mode: 'off', finalReview: true }, next, catalog).finalReview, true);
+  assert.equal(normalizeAdvisor({ finalReview: true }, { mode: 'periodic', model: route, everySteps: 5 }, catalog).finalReview, true);
   assert.equal(normalizeAdvisor({ mode: 'bogus' }, next, catalog).mode, 'periodic');
   assert.equal(normalizeAdvisor({ model: { provider: 'x', model: 'y' } }, next, catalog).model, null);
   assert.equal(normalizeAdvisor({ model: null }, next, catalog).model, null);

@@ -141,11 +141,12 @@ export class Advisor {
       mode: defaults.mode ?? 'on-demand',
       everySteps: defaults.everySteps ?? 5,
       model: defaults.model ?? null,
+      finalReview: defaults.finalReview === true,
     };
   }
 
   getDefaults() {
-    return this.settings.defaults ?? { enabled: false, mode: 'on-demand', everySteps: 5, model: null };
+    return this.settings.defaults ?? { enabled: false, mode: 'on-demand', everySteps: 5, model: null, finalReview: false };
   }
 
   async setDefaults(patch = {}) {
@@ -171,6 +172,7 @@ export class Advisor {
         mode: next.mode,
         everySteps: next.everySteps,
         model: next.model,
+        finalReview: next.finalReview,
       };
       try { await this.persist(); } catch (error) { this.settings.defaults = previous; throw error; }
       return this.getDefaults();
@@ -360,7 +362,7 @@ export class Advisor {
     if (!session) return;
     if (session.header?.origin === 'subagent' || session.header?.delegationDepth > 0) return;
     const cfg = this.get(agent.id);
-    if (cfg.mode !== 'periodic' || !cfg.model) return;
+    if (cfg.mode !== 'periodic' || !cfg.model || cfg.finalReview !== true) return;
     const key = `${agent.id}:${turn}`;
     if (this.finalReviewedTurns.has(key) || this.reviewing.has(agent.id)) return;
     this.finalReviewedTurns.add(key);
