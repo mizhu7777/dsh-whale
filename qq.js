@@ -5,6 +5,36 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { randomBytes } from 'node:crypto';
+
+const MAX_QQ_IMAGES = 4;
+const MAX_QQ_IMAGE_BYTES = 10 * 1024 * 1024;
+
+/** Recognise a raster image by its magic bytes — QQ's declared content type is not trusted. */
+function imageKind(buffer) {
+  if (buffer.length >= 8 && buffer.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))) {
+    return { mediaType: 'image/png', ext: 'png' };
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { mediaType: 'image/jpeg', ext: 'jpg' };
+  }
+  if (buffer.length >= 6) {
+    const head = buffer.subarray(0, 6).toString('latin1');
+    if (head === 'GIF87a' || head === 'GIF89a') return { mediaType: 'image/gif', ext: 'gif' };
+  }
+  if (buffer.length >= 12
+    && buffer.subarray(0, 4).toString('latin1') === 'RIFF'
+    && buffer.subarray(8, 12).toString('latin1') === 'WEBP') {
+    return { mediaType: 'image/webp', ext: 'webp' };
+  }
+  return undefined;
+}
+
+/** QQ image attachments carry a signed URL; `//`-prefixed URLs are protocol-relative. */
+function isQQImageAttachment(attachment) {
+  const type = String(attachment?.content_type ?? '');
+  return typeof attachment?.url === 'string' && (type === 'image' || type.startsWith('image/'));
+}
 
 function chunks(text, size = 1500) {
   const value = String(text ?? '');
@@ -267,7 +297,20 @@ export class QQRemote {
     }
     const text = String(msg.content ?? '').trim();
     const target = msg.replyTarget;
-    if (!text) return;
+    const attachments = Array.isArray(msg.attachments) ? msg.attachments : [];
+    const imageAttachments = attachments.filter(isQQImageAttachment).slice(0, MAX_QQ_IMAGES);
+    if (!text && imageAttachments.length === 0) {
+      if (attachments.length) await this.send(target, 'Whale 目前只接收文字和图片，其他类型的附件没有处理。');
+      return;
+    }
+    let images = [];
+    if (imageAttachments.length) {
+      images = await this.collectImages(imageAttachments);
+      if (!images.length) {
+        await this.send(target, '图片没接收到（下载失败、超过 10 MB 或格式不支持），请重发一次。');
+        return;
+      }
+    }
     if (text === '/help' || text === '帮助') {
       await this.send(target, '直接发需求即可交给 Whale 安排任务，例如：「帮我整理本周工作并输出 Markdown 到工作区」。\n/status 查看未结束事项。');
       return;
@@ -277,8 +320,9 @@ export class QQRemote {
       await this.send(target, tasks.length ? tasks.map((t) => `${t.id} ${this.statusLabel(t.status)} ${t.title}`).join('\n') : '当前没有未结束事项。');
       return;
     }
+    const prompt = text || '（用户从 QQ 发来图片，没有文字说明。请先看清图片内容，再决定怎么处理。）';
     try {
-      const result = await this.onMessage({ action: 'message', text, msgId: msg.messageId });
+      const result = await this.onMessage({ action: 'message', text: prompt, msgId: msg.messageId, images });
       // WhaleAssistant returns { action, message, taskId? } for both replies
       // and dispatch acknowledgements; older callers/tests use `reply`.
       const reply = result?.reply ?? result?.message;
@@ -286,6 +330,42 @@ export class QQRemote {
     } catch (error) {
       await this.send(target, `Whale 没处理成功：${error?.message ?? error}`).catch(() => {});
     }
+  }
+
+  /** Download QQ image attachments into <stateDir>/uploads and describe them for the assistant/task. */
+  async collectImages(attachments) {
+    const images = [];
+    for (const attachment of attachments) {
+      const url = String(attachment?.url ?? '');
+      if (!url) continue;
+      try {
+        const response = await fetch(url.startsWith('//') ? `https:${url}` : url, {
+          signal: AbortSignal.timeout(60_000),
+        });
+        if (!response.ok) throw new Error(`下载失败（HTTP ${response.status}）`);
+        const buffer = Buffer.from(await response.arrayBuffer());
+        if (buffer.length === 0) throw new Error('图片为空');
+        if (buffer.length > MAX_QQ_IMAGE_BYTES) throw new Error('图片超过 10 MB');
+        const kind = imageKind(buffer);
+        if (!kind) throw new Error('不是可识别的图片格式（只支持 PNG/JPEG/GIF/WebP）');
+        const id = `qq-${Date.now()}-${randomBytes(4).toString('hex')}.${kind.ext}`;
+        const dir = path.join(this.stateDir, 'uploads');
+        await fs.mkdir(dir, { recursive: true });
+        const file = path.join(dir, id);
+        await fs.writeFile(file, buffer, { mode: 0o600 });
+        const declared = typeof attachment.filename === 'string' ? attachment.filename.trim() : '';
+        images.push({
+          id,
+          path: file,
+          mediaType: kind.mediaType,
+          bytes: buffer.length,
+          name: (declared || `QQ图片.${kind.ext}`).slice(0, 80),
+        });
+      } catch (error) {
+        this.logger.warn?.('[whale] QQ image download failed:', error?.message ?? error);
+      }
+    }
+    return images;
   }
 
   statusLabel(status) {

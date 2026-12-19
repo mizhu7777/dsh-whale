@@ -662,10 +662,8 @@ window.__ModuleLoader__.load({
       async function submit(event) {
         if (event) event.preventDefault();
         if (busy !== null) return;
-        if (!text.trim()) {
-          setActionError(attachments.length
-            ? '请先写下要完成的任务，再附加截图说明要做什么。'
-            : '请先写下要完成的任务。');
+        if (!text.trim() && attachments.length === 0) {
+          setActionError('请先写下要完成的任务。');
           return;
         }
         setBusy('submit'); setActionError(null);
@@ -816,7 +814,7 @@ window.__ModuleLoader__.load({
               }),
               h('div', { className: 'wh-composer-foot' },
                 h('div', { className: 'wh-composer-hint' }, `Ctrl + Enter 派发 · 可粘贴或拖入截图（最多 4 张，单张 ≤10 MB）· Whale 助手先理解需求，复杂工作交给独立 DSH 会话${snapshot ? ` · 最多并行 ${snapshot.maxParallel} 项` : ''}`),
-                h('button', { type: 'submit', className: 'wh-btn wh-btn-primary', disabled: busy !== null || !snapshot || !text.trim() },
+                h('button', { type: 'submit', className: 'wh-btn wh-btn-primary', disabled: busy !== null || !snapshot || (!text.trim() && attachments.length === 0) },
                   busy === 'submit' ? 'Whale 正在理解…' : '交给 Whale')))),
           view === 'settings'
             ? h('aside', { className: 'wh-right', 'aria-label': 'Whale 设置' },

@@ -176,3 +176,36 @@ test('pasted images reach the assistant model and the dispatched task', async ()
     await fs.rm(dir, { recursive: true, force: true });
   }
 });
+
+test('an image-only message is accepted and dispatched with the image', async () => {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'whale-assistant-image-only-'));
+  try {
+    const imagePath = path.join(dir, 'shot.png');
+    const bytes = Buffer.from([0x89, 0x50, 0x4e, 0x47]);
+    await fs.writeFile(imagePath, bytes);
+
+    const requests = [];
+    let captured;
+    const core = fakeCore();
+    core.state.tasks['T-1'] = { id: 'T-1', title: '看图', status: 'queued' };
+    core.submit = async (input) => {
+      captured = input;
+      return { submittedId: 'T-1', tasks: [], feed: [{ at: Date.now() }] };
+    };
+    const assistant = new WhaleAssistant({
+      ctx: fakeContext(JSON.stringify({ action: 'dispatch', title: '看图', brief: '看截图处理', acceptance: [] }), requests),
+      core, getCatalog: async () => catalog, logger: { warn() {} },
+    });
+
+    const result = await assistant.handleMessage({
+      text: '',
+      images: [{ id: 'a.png', path: imagePath, mediaType: 'image/png', name: 'shot.png', bytes: bytes.length }],
+    });
+    assert.equal(result.action, 'dispatch');
+    assert.equal(captured.images.length, 1);
+    assert.match(captured.text, /没有附带文字说明/);
+    assert.equal(requests[0].messages[0].content[1].type, 'image');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});

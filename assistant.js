@@ -120,13 +120,14 @@ export class WhaleAssistant {
    * QQ task is owned, tracked and displayed in Whale exactly like a web task.
    */
   async handleMessage({ text, workdir, source = 'web', signal, images = [] }) {
-    const original = typeof text === 'string' ? text.trim() : '';
+    let original = typeof text === 'string' ? text.trim() : '';
     if (!original) {
-      const error = new Error(images.length
-        ? '请先写下要完成的任务，再附加截图说明要做什么。'
-        : '请先写下要完成的任务。');
-      error.status = 400;
-      throw error;
+      if (!images.length) {
+        const error = new Error('请先写下要完成的任务。');
+        error.status = 400;
+        throw error;
+      }
+      original = '（用户发来图片，没有附带文字说明。请先看懂图片内容，再决定怎么处理。）';
     }
     if (original.length > 16000) {
       const error = new Error('任务说明太长，请控制在 16000 个字符以内。');

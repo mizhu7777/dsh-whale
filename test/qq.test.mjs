@@ -202,3 +202,32 @@ test('locally generated files go to the bound owner through the Whale bot, image
   assert.equal(image.messageId, 'M-image');
   assert.equal(file.messageId, 'M-file');
 });
+
+test('an image the owner sends from QQ is downloaded and handed to the assistant', async (t) => {
+  const { connectors } = fakeConnectors();
+  const { remote, calls } = await makeRemote(t, connectors);
+  remote.phase = 'bound';
+  remote.ownerOpenid = 'OWNER';
+  remote.appId = 'A1';
+  remote.appSecret = 'S';
+  await remote.startBot();
+
+  const png = Buffer.from('89504e470d0a1a0a0000000d49484452', 'hex');
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = async () => new Response(png, { status: 200 });
+  t.after(() => { globalThis.fetch = originalFetch; });
+
+  await remote.handleInbound({}, {
+    messageId: 'm-image', senderId: 'OWNER', content: '', kind: 'c2c',
+    replyTarget: { scope: 'c2c', targetId: 'OWNER' },
+    attachments: [{ content_type: 'image', url: 'https://example.test/a.png', filename: 'shot.png' }],
+  });
+
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].images.length, 1);
+  assert.equal(calls[0].images[0].mediaType, 'image/png');
+  assert.equal(calls[0].images[0].name, 'shot.png');
+  assert.match(calls[0].images[0].path, /uploads/);
+  assert.match(calls[0].text, /没有文字说明/);
+  assert.deepEqual(await fs.readFile(calls[0].images[0].path), png);
+});

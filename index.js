@@ -551,7 +551,7 @@ export function apply(ctx, config = {}) {
       if (message.action === 'status') {
         return core.snapshot().tasks.filter((task) => ['queued', 'starting', 'running', 'awaiting_acceptance'].includes(task.status));
       }
-      return assistant.handleMessage({ text: message.text, source: 'qq' });
+      return assistant.handleMessage({ text: message.text, source: 'qq', images: message.images ?? [] });
     },
   });
   const runtime = {
