@@ -56,6 +56,22 @@ test('a zero-token error reply is still treated as a failure without the interna
   assert.match(outcome.error, /参数不合法/);
 });
 
+test('a zero-usage reply without an error pattern still counts as completed', () => {
+  const events = [
+    {
+      type: 'assistant/message',
+      data: {
+        message: { content: [{ type: 'text', text: '已完成检查' }] },
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ];
+  const outcome = readOutcome(events);
+  assert.equal(outcome.outcome, 'completed');
+  assert.equal(outcome.summary, '已完成检查');
+});
+
 /** Minimal Host context: records tool registrations and the HTTP handler. */
 function fakeHost({ prompts, sessionQuery, workspaces = [] }) {
   const disposers = [];
