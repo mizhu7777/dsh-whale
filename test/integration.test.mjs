@@ -4,9 +4,57 @@ import os from 'node:os';
 import path from 'node:path';
 import { Readable } from 'node:stream';
 import test from 'node:test';
-import { apply, createQQMessageHandler, registerQQInteractionBridge } from '../index.js';
+import { apply, createQQMessageHandler, readOutcome, registerQQInteractionBridge } from '../index.js';
 
 const quiet = { info() {}, warn() {}, error() {} };
+
+test('a provider rejection reported as assistant text is a failure, not a completed task', () => {
+  const events = [
+    {
+      type: 'assistant/message',
+      data: {
+        message: {
+          content: [{ type: 'text', text: '（请求参数有误，请检查后重试。）' }],
+          source: { replayState: { response: { responseId: 'badreq-1797700156879017538' } } },
+        },
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ];
+  const outcome = readOutcome(events);
+  assert.equal(outcome.outcome, 'failed');
+  assert.match(outcome.error, /请求参数有误/);
+  assert.match(outcome.error, /没有真正执行/);
+});
+
+test('a normal completed turn keeps its summary and deliverables', () => {
+  const events = [
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '已完成检查' }] } } },
+    { type: 'deliverables/presented', data: { files: [{ path: 'D:/work/a.md', description: '报告' }] } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ];
+  const outcome = readOutcome(events);
+  assert.equal(outcome.outcome, 'completed');
+  assert.equal(outcome.summary, '已完成检查');
+  assert.deepEqual(outcome.deliverables, [{ path: 'D:/work/a.md', description: '报告' }]);
+});
+
+test('a zero-token error reply is still treated as a failure without the internal id marker', () => {
+  const events = [
+    {
+      type: 'assistant/message',
+      data: {
+        message: { content: [{ type: 'text', text: '请求无效：参数不合法' }] },
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ];
+  const outcome = readOutcome(events);
+  assert.equal(outcome.outcome, 'failed');
+  assert.match(outcome.error, /参数不合法/);
+});
 
 /** Minimal Host context: records tool registrations and the HTTP handler. */
 function fakeHost({ prompts, sessionQuery, workspaces = [] }) {

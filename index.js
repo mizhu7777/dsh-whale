@@ -115,14 +115,29 @@ function assistantText(message) {
     .trim();
 }
 
-function readOutcome(events) {
+/** A provider rejection that DSH surfaced as ordinary assistant text. */
+function providerRejection(event) {
+  const message = event.data?.message;
+  const response = message?.source?.replayState?.response;
+  const responseId = typeof response?.responseId === 'string' ? response.responseId : '';
+  const text = assistantText(message);
+  if (responseId.startsWith('badreq-')) return text || '模型服务拒绝了本次请求';
+  const usage = event.data?.usage;
+  if (text && usage && Number(usage.totalTokens) === 0 && /参数有误|请求无效|invalid/i.test(text)) return text;
+  return '';
+}
+
+export function readOutcome(events) {
   let summary = '';
   let lastEnd;
+  let rejection = '';
   const deliverables = [];
   for (const event of events) {
     if (event.type === 'assistant/message') {
       const text = assistantText(event.data?.message);
       if (text) summary = text;
+      const refused = providerRejection(event);
+      if (refused) rejection = refused;
     } else if (event.type === 'turn/end') {
       lastEnd = event.data?.reason;
     } else if (event.type === 'deliverables/presented') {
@@ -140,6 +155,14 @@ function readOutcome(events) {
         ? '执行达到单轮输出上限，未正常收尾。'
         : `执行未正常结束（${lastEnd.kind}）。`;
     return { outcome: 'failed', error };
+  }
+  // DSH can end a turn "completed" while the provider rejected the request and
+  // its error text became the assistant reply; such a run did no work at all.
+  if (rejection) {
+    return {
+      outcome: 'failed',
+      error: `模型服务拒绝了本次请求（${rejection}），任务没有真正执行。请检查任务模型是否可用，或稍后重试。`,
+    };
   }
   return { outcome: 'completed', summary, ...(deliverables.length ? { deliverables: deliverables.slice(0, 20) } : {}) };
 }
