@@ -24,3 +24,13 @@ test('the advisor pane fits the host model menu width instead of forcing a wider
   assert.match(client, /\.wh-adv-pane \.wh-save-row \.wh-btn\{white-space:normal;text-align:center\}/);
   assert.match(client, /\[data-model-menu\]:has\(\.wh-adv-pane\)\{[^}]*width:min\(360px,calc\(100vw - 24px\)\)/);
 });
+
+test('saving advisor settings also refreshes the new-conversation defaults when they are on', () => {
+  const start = client.indexOf('async function save()');
+  const end = client.indexOf("setOk('已保存", start);
+  const save = client.slice(start, end);
+  assert.ok(start > 0 && end > start, 'save() body was located');
+  assert.match(save, /advisor-defaults-set/);
+  assert.match(save, /const defaults = defaultOn/);
+  assert.match(save, /mode: result\.mode, everySteps: result\.everySteps/);
+});

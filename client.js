@@ -569,7 +569,17 @@ window.__ModuleLoader__.load({
             sessionId, mode: draft.mode, model: draft.mode === 'off' ? draft.model : draft.model, everySteps: every,
             finalReview: draft.finalReview === true,
           });
-          const merged = { ...saved, ...result, catalog };
+          // When new conversations are set to use this setup, saving must
+          // refresh the defaults too: edits made after ticking the box (for
+          // example a new review interval) otherwise only reach this session
+          // and every new conversation keeps the old values.
+          const defaults = defaultOn
+            ? await api('advisor-defaults-set', {
+                enabled: true, mode: result.mode, everySteps: result.everySteps,
+                model: result.model, finalReview: result.finalReview === true,
+              })
+            : saved.defaults;
+          const merged = { ...saved, ...result, catalog, ...(defaults ? { defaults } : {}) };
           setAdvisorCache(sessionId, merged);
           touched.current = false;
             setDraft({
