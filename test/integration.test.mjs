@@ -72,6 +72,27 @@ test('a zero-usage reply without an error pattern still counts as completed', ()
   assert.equal(outcome.summary, '已完成检查');
 });
 
+test('an older provider refusal in the same session does not fail a later successful turn', () => {
+  const events = [
+    {
+      type: 'assistant/message',
+      data: {
+        message: {
+          content: [{ type: 'text', text: '（请求参数有误，请检查后重试。）' }],
+          source: { replayState: { response: { responseId: 'badreq-1' } } },
+        },
+        usage: { inputTokens: 0, outputTokens: 0, totalTokens: 0 },
+      },
+    },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+    { type: 'assistant/message', data: { message: { content: [{ type: 'text', text: '找到了，已完成' }] } } },
+    { type: 'turn/end', data: { reason: { kind: 'completed' } } },
+  ];
+  const outcome = readOutcome(events);
+  assert.equal(outcome.outcome, 'completed');
+  assert.equal(outcome.summary, '找到了，已完成');
+});
+
 /** Minimal Host context: records tool registrations and the HTTP handler. */
 function fakeHost({ prompts, sessionQuery, workspaces = [] }) {
   const disposers = [];

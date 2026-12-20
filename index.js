@@ -135,9 +135,13 @@ export function readOutcome(events) {
   for (const event of events) {
     if (event.type === 'assistant/message') {
       const text = assistantText(event.data?.message);
-      if (text) summary = text;
-      const refused = providerRejection(event);
-      if (refused) rejection = refused;
+      if (text) {
+        // Only the reply that becomes the reported result decides whether the
+        // provider refused: an older refusal in the same session (a previous
+        // turn) must not fail a later successful turn.
+        summary = text;
+        rejection = providerRejection(event);
+      }
     } else if (event.type === 'turn/end') {
       lastEnd = event.data?.reason;
     } else if (event.type === 'deliverables/presented') {
