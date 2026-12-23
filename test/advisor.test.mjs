@@ -321,3 +321,101 @@ test('on-demand sessions never get an automatic delivery review', async () => {
   assert.equal(calls.length, 0);
   assert.equal(session.appended.length, 0);
 });
+
+/**
+ * Boot an Advisor over a real temp config file with a fake Host that exposes
+ * only the services the on-demand visibility wiring uses.
+ */
+async function advisorWithHost({ sessions = {}, agents = [] } = {}) {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'whale-advisor-gate-'));
+  await fsp.writeFile(path.join(dir, 'advisor.json'), JSON.stringify({ sessions, defaults: null }));
+  const sections = [];
+  const handlers = new Map();
+  const ctx = {
+    get(name) {
+      if (name === 'systemPrompt') return { section(def) { sections.push(def); return () => {}; } };
+      if (name === 'agents') return { list: () => agents };
+      return undefined;
+    },
+    on(event, handler) {
+      if (!handlers.has(event)) handlers.set(event, []);
+      handlers.get(event).push(handler);
+    },
+    effect(fn) { return fn(); },
+    llm: {},
+  };
+  const advisor = new Advisor({
+    ctx, stateDir: dir, getCatalog: async () => ({ default: null, groups: [] }), logger: quiet,
+  });
+  await advisor.init();
+  return { advisor, sections, handlers, dir };
+}
+
+function gateableAgent(id, header = {}) {
+  const masks = [];
+  return {
+    id, session: { header }, masks,
+    ctx: {
+      tools: {
+        restrict(filter) {
+          const mask = { filter, disposed: false };
+          masks.push(mask);
+          return () => { mask.disposed = true; };
+        },
+      },
+    },
+  };
+}
+
+test('on-demand sessions get advisor usage guidance in the system prompt, others do not', async () => {
+  const { sections, dir } = await advisorWithHost({
+    sessions: {
+      od: { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 },
+      pd: { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 5 },
+      off: { mode: 'off', model: null, everySteps: 5 },
+    },
+  });
+  try {
+    const section = sections.find((candidate) => candidate.name === 'whale:advisor-on-demand');
+    assert.ok(section, 'guidance section is registered');
+    assert.equal(typeof section.text, 'function');
+    const od = section.text({ session: { id: 'od', header: {} } });
+    assert.match(od, /按需调用已在本会话开启/);
+    assert.match(od, /动手写文件/);
+    assert.match(od, /认为任务完成时/);
+    assert.equal(section.text({ session: { id: 'pd', header: {} } }), '');
+    assert.equal(section.text({ session: { id: 'off', header: {} } }), '');
+    assert.equal(section.text({ session: { id: 'od', header: { origin: 'subagent' } } }), '');
+    assert.equal(section.text({}), '');
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('the advisor tool is hidden outside on-demand mode and follows settings changes', async () => {
+  const od = gateableAgent('od');
+  const pd = gateableAgent('pd');
+  const sub = gateableAgent('sub', { origin: 'subagent' });
+  const { advisor, dir } = await advisorWithHost({
+    sessions: {
+      od: { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 },
+      pd: { mode: 'periodic', model: { provider: 'p', model: 'm' }, everySteps: 5 },
+      sub: { mode: 'on-demand', model: { provider: 'p', model: 'm' }, everySteps: 5 },
+    },
+    agents: [od, pd, sub],
+  });
+  try {
+    assert.equal(od.masks.length, 0, 'on-demand session keeps the tool');
+    assert.deepEqual(pd.masks[0].filter, { deny: ['whale_consult_advisor'] });
+    assert.deepEqual(sub.masks[0].filter, { deny: ['whale_consult_advisor'] }, 'subagent sessions do not get the tool');
+    await advisor.set('pd', { mode: 'on-demand' });
+    assert.equal(pd.masks[0].disposed, true, 'switching to on-demand lifts the mask');
+    assert.equal(pd.masks.length, 1);
+    await advisor.set('pd', { mode: 'periodic' });
+    assert.equal(pd.masks.length, 2, 'switching back hides the tool again');
+    await advisor.set('od', { mode: 'off' });
+    assert.equal(od.masks.length, 1, 'turning on-demand off hides the tool');
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});

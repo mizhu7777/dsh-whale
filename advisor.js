@@ -17,6 +17,30 @@ const ADVISOR_SYSTEM = [
   '用简洁中文给出：1）发现的具体问题与依据；2）建议的下一步。无明显问题时仅回复 NO_CONCERNS。',
 ].join('\n');
 
+/**
+ * Workflow guidance for tool ("on-demand") mode. It is rendered only for
+ * on-demand sessions; without it the main model sees a tool with no cue that
+ * it is enabled or when to call it (and in practice never calls it).
+ * Mirrors the way MiniMax Code's advisor injects its <advisor> system section.
+ */
+const ON_DEMAND_GUIDANCE = [
+  '<advisor>',
+  'Whale 顾问的按需调用已在本会话开启。调用 whale_consult_advisor 会把当前对话的文本摘录交给独立的顾问模型审阅并返回建议；顾问只读对话，不执行工具、不改文件。若想让它重点确认某个问题，把问题写在 question 参数里。',
+  '',
+  '在开始实质工作前调用：动手写文件或改代码之前、把某个理解当作结论之前、在假设上继续之前。若需要先定位文件、读代码摸清情况，先做完这些，再调用顾问。',
+  '',
+  '也在这些时机调用：',
+  '- 认为任务完成时：先把交付物落盘，并亲自核对结果。',
+  '- 卡住时：错误反复出现、思路不收敛。',
+  '- 考虑改变做法之前。',
+  '',
+  '如果下一步完全由刚读到的工具输出决定，可以跳过。',
+  '认真权衡建议：与你的证据冲突时保留自己的判断并在回复中说明分歧；顾问的建议不能替代用户的明确要求。',
+  '</advisor>',
+].join('\n');
+
+const ADVISOR_TOOL_NAME = 'whale_consult_advisor';
+
 const ADVICE_MAX_CHARS = 2000;
 const CONSULT_TIMEOUT_MS = 5 * 60_000;
 const FINAL_REVIEW_TIMEOUT_MS = 90_000;
@@ -85,6 +109,7 @@ export class Advisor {
     this.lastReviews = new Map();
     this.finalReviewedTurns = new Set();
     this.persistChain = Promise.resolve();
+    this.toolMasks = new Map();
   }
 
   async init() {
@@ -115,8 +140,80 @@ export class Advisor {
       }
     }
     this.registerTool();
+    this.installGuidance();
     this.ctx.on('agent/pre-step', ({ agent, step, signal }, next) => this.beforeStep({ agent, step, signal }, next), { global: true });
     this.ctx.on('agent/turn-stopping', ({ agent, turn, signal }) => { void this.finalReview(agent, turn, signal); }, { global: true });
+    // The advisor tool is only offered in on-demand sessions, the way MiniMax
+    // Code's advisor catalog only offers its tool when a turn bound it.
+    this.ctx.effect(() => () => {
+      for (const dispose of this.toolMasks.values()) dispose();
+      this.toolMasks.clear();
+    }, 'whale: advisor tool masks');
+    this.ctx.on('agent/created', () => { this.syncToolVisibility(); return undefined; }, { global: true });
+    this.ctx.on('agent/disposed', ({ agent }) => {
+      const dispose = this.toolMasks.get(agent);
+      if (dispose) {
+        this.toolMasks.delete(agent);
+        dispose();
+      }
+    }, { global: true });
+    this.syncToolVisibility();
+  }
+
+  /** A session whose advisor tool should be visible (on-demand, not a subagent). */
+  wantsOnDemandTool(agent) {
+    const header = agent?.session?.header;
+    if (header?.origin === 'subagent' || (header?.delegationDepth ?? 0) > 0) return false;
+    const cfg = this.get(agent.id);
+    return cfg.mode === 'on-demand' && Boolean(cfg.model);
+  }
+
+  /**
+   * Restrict the inherited advisor tool for every live session that did not
+   * enable on-demand mode. Sessions that do enable it keep (or regain) the
+   * tool. Called on init, on agent creation, and after settings change.
+   */
+  syncToolVisibility() {
+    const agents = this.ctx.get?.('agents');
+    if (!agents?.list) return;
+    const live = new Set(agents.list());
+    for (const [agent, dispose] of [...this.toolMasks]) {
+      if (!live.has(agent) || this.wantsOnDemandTool(agent)) {
+        this.toolMasks.delete(agent);
+        dispose();
+      }
+    }
+    for (const agent of live) {
+      if (this.toolMasks.has(agent) || this.wantsOnDemandTool(agent)) continue;
+      if (typeof agent.ctx?.tools?.restrict !== 'function') continue;
+      try {
+        this.toolMasks.set(agent, agent.ctx.tools.restrict({ deny: [ADVISOR_TOOL_NAME] }));
+      } catch (error) {
+        this.logger.warn?.('[whale] advisor tool could not be hidden for a session:', error?.message ?? error);
+      }
+    }
+  }
+
+  /**
+   * Session-scoped usage guidance: only on-demand sessions see the text, and
+   * the tool itself is hidden there by syncToolVisibility(). Follows the
+   * pattern of MiniMax Code's <advisor> section contributed per turn.
+   */
+  installGuidance() {
+    const prompt = this.ctx.get?.('systemPrompt');
+    if (!prompt?.section) return;
+    this.ctx.effect(() => prompt.section({
+      name: 'whale:advisor-on-demand',
+      order: 450,
+      interpolate: false,
+      text: (context) => {
+        const session = context?.session;
+        if (!session?.id) return '';
+        if (session.header?.origin === 'subagent' || (session.header?.delegationDepth ?? 0) > 0) return '';
+        const cfg = this.get(session.id);
+        return cfg.mode === 'on-demand' && cfg.model ? ON_DEMAND_GUIDANCE : '';
+      },
+    }), 'whale: advisor on-demand guidance');
   }
 
   async persist() {
@@ -177,6 +274,7 @@ export class Advisor {
         finalReview: next.finalReview,
       };
       try { await this.persist(); } catch (error) { this.settings.defaults = previous; throw error; }
+      this.syncToolVisibility();
       return this.getDefaults();
     });
     this.persistChain = run.catch(() => {});
@@ -203,6 +301,7 @@ export class Advisor {
         else this.settings.sessions[sessionId] = previousRaw;
         throw error;
       }
+      this.syncToolVisibility();
       return next;
     });
     this.persistChain = run.catch(() => {});
@@ -269,8 +368,8 @@ export class Advisor {
     if (!tools?.register) return;
     const advisor = this;
     this.ctx.effect(() => tools.register({
-      name: 'whale_consult_advisor',
-      description: '仅在当前会话启用了 Whale 顾问的“按需调用”时使用：请另一个审阅模型查看截至目前的工作并给出建议。顾问只给建议，不能修改文件或运行命令。',
+      name: ADVISOR_TOOL_NAME,
+      description: '请独立的 Whale 顾问审阅当前对话并给出只读建议。顾问只读对话内容，不执行工具、不改文件。可以把希望它重点确认的具体问题（最多 2000 字）写在 question 里。',
       parameters: {
         type: 'object',
         properties: {
